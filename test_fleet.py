@@ -2,9 +2,11 @@
 
 Support for other boards, modes, and systems must not change how these
 miners are tuned. FLEET_DECISIONS_SHA256 is the fingerprint of the tuner's
-answers over a fixed grid of Gamma 601 readings, taken from the code before
-any of that existed (commit 986fb10). A change that moves it changes the
-fleet's tuning; update the fingerprint only when that is the point.
+answers over a fixed grid of Gamma 601 readings, updated on 2026-12-27 when
+the owner raised the 601's Max hashrate caps (1250 MHz, 71°C / 100°C with a
+3°C firmware trip margin, 47 W supply guard, 2.5% error budget). A change
+that moves it changes the fleet's tuning; update the fingerprint only when
+that is the point.
 """
 
 import hashlib
@@ -20,7 +22,7 @@ import autotune
 import config
 
 FLEET_DECISIONS_SHA256 = (
-    "751014f6b65830a94f584944db78809a99aea8704991a0d920c8096a0ab4fafb"
+    "a16178194e1fab3d0d2465a769cee901979c6ee14b80582eb4a8584c69f30a3f"
 )
 
 
@@ -239,9 +241,10 @@ class FleetTests(unittest.TestCase):
             self.assertTrue(loaded[key], key)
         self.assertEqual(loaded["default_mode"], "max_hashrate")
         new = config.new_miner_record("BM1370 601", "192.168.1.105", "Goose", loaded)
+        expected_new = config.gamma_601_limits(loaded)
         self.assertEqual(
-            {key: new[key] for key in OLD_FLEET_MINER if key in config.GAMMA601_LIMITS},
-            {key: OLD_FLEET_MINER[key] for key in config.GAMMA601_LIMITS},
+            {key: new[key] for key in expected_new},
+            expected_new,
         )
 
     def test_fleet_miner_tunes_in_max_mode_with_the_fan_at_100(self):

@@ -245,11 +245,11 @@ INPUT_FLOOR_SHARE = 0.98
 VERIFIED_LIMITS = {
     # Six repasted, custom-cooled boards on an oversized 5 V supply.
     # 350 MHz is the lowest BM1370 preset (the GammaDuo list). 1500 mV and
-    # 1100 MHz were chosen for that cooling. 29 A stays 1 A under the
+    # 1250 MHz were chosen for that cooling. 29 A stays 1 A under the
     # regulator's 30 A shutdown. 0.3 mV per MHz was measured at 525-955 MHz.
     "601": Limits(
         min_freq=350,
-        max_freq=1100,
+        max_freq=1250,
         min_volt=1000,
         max_volt=1500,
         max_core_amps=29.0,

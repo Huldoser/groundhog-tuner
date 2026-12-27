@@ -3,6 +3,7 @@ import sys
 import unittest
 from unittest import mock
 
+import autotune
 import modes
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
@@ -24,7 +25,9 @@ class SimulationTests(unittest.TestCase):
         self.assertLessEqual(balanced["peak ASIC °C"], modes.SAFE_MAX_TEMP, results)
         self.assertLessEqual(balanced["VR °C"], modes.SAFE_MAX_VR_TEMP, results)
         for result in results.values():
-            self.assertLess(result["peak ASIC °C"], 71.0, results)
+            self.assertLess(
+                result["peak ASIC °C"], autotune.TRIP_SAFE_MAX_TEMP, results
+            )
 
     def test_stock_cooling_on_a_warm_day(self):
         self._check("stock", 30)

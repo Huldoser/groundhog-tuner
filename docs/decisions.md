@@ -61,7 +61,7 @@ Power is about P0 + k·f·V², so energy per hash is about P0/f + k·V². On a G
 
 | Cooling | Mode | Clocks | Good GH/s | J/TH | Peak ASIC |
 | --- | --- | --- | --- | --- | --- |
-| Stock | Max hashrate | 610 MHz / 1180 mV | 1222 | 19.4 | 69 °C |
+| Stock | Max hashrate | 625 MHz / 1190 mV | 1265 | 19.3 | 70.5 °C |
 | Stock | Balanced | 515 MHz / 1140 mV | 1047 | 18.8 | 64 °C |
 | Stock | Efficiency | 395 MHz / 1000 mV | 797 | 17.2 | 61 °C |
 | Custom | Max hashrate | 995 MHz / 1320 mV | 2027 | 21.3 | 63 °C |
@@ -128,7 +128,7 @@ What these mean for the tuner:
 | # | Decision | This fleet | Why | For others |
 | --- | --- | --- | --- | --- |
 | 7 | Lowest frequency | 350 MHz | The lowest BM1370 preset, taken from the GammaDuo list; the Gamma list starts at 400 | **Board:** the ASIC's lowest preset |
-| 8 | Highest frequency | 1100 MHz, as both hard cap and default | A strong chip may climb; heat or errors stop it | **Board** for the hard cap (experimental: 1.5 × the top preset, *proposed*). **Mode** for the default (done) |
+| 8 | Highest frequency | 1250 MHz, as both hard cap and default (raised from 1100 MHz on 2026-12-27) | A strong chip may climb; heat, current, or errors stop it | **Board** for the hard cap (experimental: 1.5 × the top preset, *proposed*). **Mode** for the default (done) |
 | 9 | Lowest voltage | 1000 mV | The lowest BM1370 preset, and the regulator refuses less | **Board:** the ASIC's lowest preset |
 | 10 | Highest voltage | 1500 mV, as both hard cap and default | Repasted fleet that runs at 1300+ mV on purpose | **Mode** (*proposed*): Max = top preset + 250 mV on verified boards, top preset on experimental ones. Balanced = top preset. Efficiency = stock voltage (done) |
 | 11 | Stock and start clocks | 525 MHz / 1150 mV | Gamma factory clocks | **Board:** the ASIC table above |
@@ -139,20 +139,20 @@ What these mean for the tuner:
 
 | # | Decision | This fleet | Why | For others |
 | --- | --- | --- | --- | --- |
-| 14 | ASIC cap | 70 °C | Repasted. 1 °C under the trip guard | **Mode** (*proposed*): Max 70, Balanced 65, Efficiency 65 (done) |
-| 15 | Regulator cap | 95 °C | Repasted; the regulator is rated far hotter | **Mode** (*proposed*): Max 95, others 85. Skipped on boards with no regulator sensor (done) |
-| 16 | Firmware trip and margin | 75 °C ASIC / 105 °C regulator, 4 °C margin, so caps stay at or under 71 / 101 | AxeOS cuts power, then restarts 100 MHz and 100 mV lower, with no floor | **Keep:** the same thresholds on every board in v2.15.3 |
+| 14 | ASIC cap | 71 °C (raised from 70 °C on 2026-12-27) | Repasted. 1 °C under the trip guard and 4 °C under AxeOS's 75 °C cutoff | **Mode**: Max 70 (71 on 601), Balanced 65, Efficiency 65 (done) |
+| 15 | Regulator cap | 100 °C (raised from 95 °C on 2026-12-27) | Repasted; 2 °C under the trip guard and far under the TPS546's 145 °C fault | **Mode**: Max 95 (100 on 601), others 85. Skipped on boards with no regulator sensor (done) |
+| 16 | Firmware trip and margin | 75 °C ASIC / 105 °C regulator, 3 °C margin (tightened from 4 °C on 2026-12-27), so caps stay at or under 72 / 102 | AxeOS cuts power, then restarts 100 MHz and 100 mV lower, with no floor | **Keep:** the same thresholds on every board in v2.15.3 |
 | 17 | Trip guard | Shed 20 MHz and 10 mV every 30 s inside the margin | Get ahead of the firmware's own cut | **Keep** |
-| 18 | Hysteresis | 3 °C on the ASIC and the regulator | Stops flapping at a cap | **Keep** |
-| 19 | Size of a heat retreat | One step per 3 °C over, plus one voltage step while errors are at most half the budget | A hot afternoon needs a bigger cut | **Keep** |
-| 20 | Climbing again after a wall | Once 3 °C cooler, or after 6 hours | Day and night with the windows open | **Keep** |
+| 18 | Hysteresis | 2 °C on the ASIC and the regulator (tightened from 3 °C on 2026-12-27) | Stops flapping while staying closer to the thermal cap | **Keep** |
+| 19 | Size of a heat retreat | One step per 2 °C over (per tolerance band), plus one voltage step while errors are at most half the budget | A hot afternoon needs a bigger cut | **Keep** |
+| 20 | Climbing again after a wall | Once 2 °C cooler, or after 2 hours (tightened from 3 °C / 6 h on 2026-12-27) | Day and night with the windows open | **Keep** |
 | 21 | One-off raises of saved caps | Step 2 (repaste: 70 °C / 95 °C / 1500 mV) and step 3 (29 A) raised saved caps on load | This fleet's history | **Removed:** an update never changes a saved value. New defaults reach new miners only, and the file an older version saved is kept as `config.backup-vN.json` (done) |
 
 ## Power and wiring
 
 | # | Decision | This fleet | Why | For others |
 | --- | --- | --- | --- | --- |
-| 22 | Watt cap | 50 W, as a runaway guard rather than a limit | Oversized supply | **Option:** a first-run question about the supply. The default is the AxeOS `maxPower` for the family (Gamma 40 W, Hex 90 W, GammaHex 180 W) (done) |
+| 22 | Watt cap | 47 W (lowered from 50 W on 2026-12-27 to keep six boards under a 300 W 5 V supply) | Oversized supply with six boards (6 × 47 W = 282 W < 300 W) | **Option:** a first-run question about the supply. The default is the AxeOS `maxPower` for the family (Gamma 40 W, Hex 90 W, GammaHex 180 W) (done) |
 | 23 | Input floor | 4.9 V | 5 V supply with loss in the wiring | **Board** (*proposed*): 0.98 × nominal, so 4.9 V on 5 V boards and 11.76 V on 12 V boards (done) |
 | 24 | Core current cap | 29 A cap and 29 A hard limit | The regulator shuts down with no retry at 30 A | **Board:** hard limit = 29/30 of the regulator's shutdown, rounded down to 0.5 A: 29 A on 30 A regulators, 53 A on 55 A, 154.5 A on 160 A. A flat −1 A margin would leave a 160 A regulator 0.6% of room. **Mode**: Max at the hard limit, others at the regulator's warning level. None on DS4432U boards (done) |
 | 25 | Droop limit | 40 mV, flagged after 3 reads | The rail lags right after a voltage change | **Keep.** Check it on DS4432U boards |
@@ -164,11 +164,11 @@ What these mean for the tuner:
 
 | # | Decision | This fleet | Why | For others |
 | --- | --- | --- | --- | --- |
-| 29 | Error budget | 2% | A balance between errors and clocks | **Keep** for every mode. J/TH already counts only good hashrate |
+| 29 | Error budget | 2.5% on the 601 Max preset (2% default elsewhere) | A balance between noisy error spikes and clocks; `good_hashrate_held` still rejects steps that lose good GH/s | **Keep** 2% for Balanced/Efficiency and other boards |
 | 30 | Rejected shares | Over 1% of at least 100 judged shares; above-target has to hold for 2 windows | One reject must not move the clocks | **Keep** |
 | 31 | Hashrate shortfall | Under 85% of expected | The BM1370 self-test threshold | **Board:** 80% on the BM1368, 85% on the others (done) |
 | 32 | Restart on high errors | One restart at 10% (or 5× the budget) | AxeOS can leave the ASIC broken after a trip | **Keep** |
-| 33 | Flatline detection | Off | Not needed on this fleet | **Keep** (off by default) |
+| 33 | Flatline detection | On by default (enabled on 2026-12-27) | Recovers from AxeOS flatlines on pushed overclocks | **Keep** (on by default for new configs) |
 | 34 | `errorPercentage` required | A miner without it is skipped | v2.15.1 always reports it on a Gamma | **Keep:** every ASIC driver in v2.15.3 reads its error-count register (0x4C), so every board reports a real `errorPercentage`. Only older firmware is skipped |
 
 ## Session behavior

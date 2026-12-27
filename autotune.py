@@ -583,8 +583,8 @@ ASIC_OFF_RESTART_SECONDS = 5 * 60
 # A hold that stopped under a hashrate or silicon wall climbs again once the
 # chip is this much cooler than when it hit that wall, or after this long.
 # Errors grow with heat, so a wall found on a hot afternoon may not be there at night.
-RECLIMB_COOLER_C = 3.0
-RECLIMB_AFTER_SECONDS = 6 * 60 * 60
+RECLIMB_COOLER_C = 2.0
+RECLIMB_AFTER_SECONDS = 2 * 60 * 60
 # Settled errors this far over budget, with no trial open, are not a silicon
 # wall. AxeOS can leave the ASIC like that after an overheat recovery. One
 # restart per episode re-initialises it.
