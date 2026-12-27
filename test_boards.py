@@ -60,7 +60,7 @@ class BoardTableTests(unittest.TestCase):
     def test_the_601_keeps_the_fleet_limits(self):
         board = boards.GAMMA_601
         self.assertEqual(board.status, boards.VERIFIED)
-        self.assertEqual((config.HARD_MIN_FREQ, config.HARD_MAX_FREQ), (350, 1100))
+        self.assertEqual((config.HARD_MIN_FREQ, config.HARD_MAX_FREQ), (350, 1250))
         self.assertEqual((config.HARD_MIN_VOLT, config.HARD_MAX_VOLT), (1000, 1500))
         self.assertEqual(config.HARD_MAX_CORE_AMPS, 29.0)
         self.assertEqual((config.STOCK_FREQ, config.STOCK_VOLT), (525, 1150))
@@ -253,7 +253,7 @@ class BoardLimitTests(unittest.TestCase):
         self.assertEqual(parse("max_volt", "1500", supra), 1300)
         self.assertEqual(parse("max_core_amps", "40", supra), 29.0)
         self.assertEqual(parse("max_core_amps", "40", ultra), 40.0)
-        self.assertEqual(parse("max_freq", "2000"), 1100)
+        self.assertEqual(parse("max_freq", "2000"), 1250)
 
     def test_limits_screen_fits_the_board(self):
         titles = [section["title"] for section in dashboard.hardware_limits()]

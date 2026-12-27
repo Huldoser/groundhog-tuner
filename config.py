@@ -107,7 +107,7 @@ RETIRED_MINER_KEYS = (
 # User caps and the tuner's emergency retreat stay this margin under those trips.
 FIRMWARE_ASIC_TRIP_C = 75.0
 FIRMWARE_VR_TRIP_C = 105.0
-FIRMWARE_TRIP_MARGIN_C = 4.0
+FIRMWARE_TRIP_MARGIN_C = 3.0
 # AxeOS v2.15.3 marks the input "Danger: Low Voltage" under 94.9% of 5 V.
 AXEOS_LOW_INPUT_V = 4.745
 
@@ -128,11 +128,13 @@ TPS546_OT_FAULT_C = _GAMMA_REGULATOR.ot_fault
 STOCK_FREQ, STOCK_VOLT = GAMMA_601.stock_clocks
 
 # Per-miner caps for a repasted, custom-cooled Gamma 601. Still editable per chip.
-# The tuner climbs while the ASIC is at or under 70°C and the regulator at or
-# under 95°C, and steps down above them. 70°C stays 1°C under the trip guard
-# and 5°C under the AxeOS cutoff; the regulator chip itself is rated far hotter. After a heat retreat it waits until
-# both are a tolerance band under their caps before climbing again. max_watts is a runaway guard, not the performance limit.
-# max_freq is the hard cap so a strong chip is not stopped early.
+# The tuner climbs while the ASIC is at or under 71°C and the regulator at or
+# under 100°C, and steps down above them. 71°C stays 1°C under the trip guard
+# and 4°C under the AxeOS cutoff; the regulator chip itself is rated far hotter.
+# After a heat retreat it waits until both are a tolerance band under their caps
+# before climbing again. max_watts (47 W) keeps six miners safely under a 300 W
+# 5 V supply while leaving room for 29 A at up to ~1.45 V. max_freq is the hard
+# cap so a strong chip is not stopped early.
 GAMMA601_LIMITS = {
     "min_freq": HARD_MIN_FREQ,
     "max_freq": HARD_MAX_FREQ,
@@ -140,11 +142,11 @@ GAMMA601_LIMITS = {
     "min_volt": HARD_MIN_VOLT,
     "max_volt": 1500,
     "start_volt": STOCK_VOLT,
-    "max_temp": 70,
-    "max_watts": 50,
-    "max_vr_temp": 95,
+    "max_temp": 71,
+    "max_watts": 47,
+    "max_vr_temp": 100,
     "min_input_voltage": DEFAULT_MIN_INPUT_VOLTAGE,
-    "max_error_percentage": DEFAULT_MAX_ERROR_PERCENTAGE,
+    "max_error_percentage": 2.5,
     "max_droop_mv": DEFAULT_MAX_DROOP_MV,
     "max_core_amps": DEFAULT_MAX_CORE_AMPS,
 }
@@ -620,9 +622,9 @@ def get_default_config():
         "voltage_step": 10,
         "frequency_step": 5,
         "monitor_interval": 5,
-        "default_target_temp": 70,
-        "temp_tolerance": 3,
-        "vr_temp_tolerance": 3,
+        "default_target_temp": 71,
+        "temp_tolerance": 2,
+        "vr_temp_tolerance": 2,
         "refresh_interval": 180,
         "fast_start": True,
         "continue_from_live": True,
@@ -636,7 +638,7 @@ def get_default_config():
         "pool_check_enabled": False,
         "firmware_check_enabled": False,
         "supply_watts": "",
-        "flatline_detection_enabled": False,
+        "flatline_detection_enabled": True,
         "flatline_hashrate_repeat_count": 5,
         "miners": [],
     }

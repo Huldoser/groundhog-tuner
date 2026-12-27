@@ -1582,21 +1582,21 @@ class DecisionTests(unittest.TestCase):
 
     def test_trip_guard_asks_for_an_immediate_retreat(self):
         self.assertTrue(_retreat(temp=72, max_temp=80))
-        self.assertTrue(_retreat(vr_temp=101, max_vr_temp=110))
-        self.assertFalse(_retreat(temp=70.9, max_temp=80))
+        self.assertTrue(_retreat(vr_temp=102, max_vr_temp=110))
+        self.assertFalse(_retreat(temp=71.9, max_temp=80))
 
     def test_temperature_caps_stay_under_the_firmware_trip(self):
         base = {"min_freq": 400, "max_freq": 800, "min_volt": 1000, "max_volt": 1300}
         capped = autotune.clamp_limits(dict(base, max_temp=80, max_vr_temp=110))
-        self.assertEqual(capped["max_temp"], 71)
-        self.assertEqual(capped["max_vr_temp"], 101)
+        self.assertEqual(capped["max_temp"], 72)
+        self.assertEqual(capped["max_vr_temp"], 102)
         kept = autotune.clamp_limits(dict(base, max_temp=68, max_vr_temp=88))
         self.assertEqual(kept["max_temp"], 68)
         self.assertEqual(kept["max_vr_temp"], 88)
         running = autotune.refresh_running_limits(
             dict(kept, max_watts=50), {"max_temp": 90}
         )
-        self.assertEqual(running["max_temp"], 71)
+        self.assertEqual(running["max_temp"], 72)
 
     def test_firmware_lowered_clocks_needs_a_large_drop_and_no_rise(self):
         self.assertTrue(autotune.firmware_lowered_clocks((550, 1150), (450, 1050)))
@@ -1611,13 +1611,13 @@ class DecisionTests(unittest.TestCase):
         limit = autotune.RECLIMB_AFTER_SECONDS
         args = {"max_temp": 68, "temp_tolerance": 3, "max_error_percentage": 2.0}
         self.assertTrue(
-            autotune.hold_may_reclimb(60, 64, 0, 10, error_percentage=0.5, **args)
-        )
-        self.assertFalse(
             autotune.hold_may_reclimb(62, 64, 0, 10, error_percentage=0.5, **args)
         )
+        self.assertFalse(
+            autotune.hold_may_reclimb(63, 64, 0, 10, error_percentage=0.5, **args)
+        )
         self.assertTrue(
-            autotune.hold_may_reclimb(62, 64, 0, limit, error_percentage=0.5, **args)
+            autotune.hold_may_reclimb(63, 64, 0, limit, error_percentage=0.5, **args)
         )
         # Errors over half the budget or a chip inside its band stays put.
         self.assertFalse(
@@ -1913,9 +1913,9 @@ class DecisionTests(unittest.TestCase):
         # AxeOS turns the regulator back on before a failed ASIC start, so
         # power does not decide it.
         self.assertTrue(autotune.overheat_latched(dict(info, power=12), 0, latch, 85))
-        # Over 91°C the firmware may still be cooling, whatever the cap.
+        # Over 92°C the firmware may still be cooling, whatever the cap.
         self.assertFalse(
-            autotune.overheat_latched(dict(info, vrTemp=93), 0, latch, 101)
+            autotune.overheat_latched(dict(info, vrTemp=93), 0, latch, 102)
         )
         # AxeOS adds a fixed 5 W to Gamma power, so a powered-down ASIC reads 5 W.
         self.assertTrue(autotune.overheat_latched(dict(info, power=5.0), 0, latch, 85))
@@ -2246,7 +2246,7 @@ class SessionTests(unittest.TestCase):
         stop_event = threading.Event()
         runtime = dict(FAST_CONFIG)
         del runtime["flatline_detection_enabled"]
-        self.assertFalse(config.get_default_config()["flatline_detection_enabled"])
+        self.assertTrue(config.get_default_config()["flatline_detection_enabled"])
 
         def restart(ip):
             restarts.append(ip)
@@ -5616,7 +5616,7 @@ class SessionTests(unittest.TestCase):
             )
             thread.join(30)
         self.assertFalse(thread.is_alive())
-        self.assertTrue(any("71°C ASIC" in message for message in logs))
+        self.assertTrue(any("72°C ASIC" in message for message in logs))
 
 
 class InstallAndConfigTests(unittest.TestCase):
@@ -5696,7 +5696,7 @@ class InstallAndConfigTests(unittest.TestCase):
             }
         )
         self.assertEqual(clamped["min_freq"], 350)
-        self.assertEqual(clamped["max_freq"], 1100)
+        self.assertEqual(clamped["max_freq"], 1250)
         self.assertEqual(clamped["min_volt"], 1000)
         self.assertEqual(clamped["max_volt"], 1500)
 
@@ -5726,15 +5726,15 @@ class InstallAndConfigTests(unittest.TestCase):
                 config.add_miner("Gamma", "10.0.0.6", "gamma-1")
                 miners = config.get_miners()
                 self.assertEqual(miners[0]["mode"], "max_hashrate")
-                self.assertEqual(miners[0]["max_temp"], 70)
+                self.assertEqual(miners[0]["max_temp"], 71)
                 self.assertEqual(miners[0]["start_freq"], 525)
                 self.assertEqual(miners[0]["start_volt"], 1150)
-                self.assertEqual(miners[0]["max_freq"], 1100)
+                self.assertEqual(miners[0]["max_freq"], 1250)
                 self.assertEqual(miners[0]["max_volt"], 1500)
-                self.assertEqual(miners[0]["max_watts"], 50)
-                self.assertEqual(miners[0]["max_vr_temp"], 95)
+                self.assertEqual(miners[0]["max_watts"], 47)
+                self.assertEqual(miners[0]["max_vr_temp"], 100)
                 self.assertEqual(miners[0]["min_input_voltage"], 4.9)
-                self.assertEqual(miners[0]["max_error_percentage"], 2.0)
+                self.assertEqual(miners[0]["max_error_percentage"], 2.5)
                 self.assertEqual(miners[0]["nickname"], "gamma-1")
                 self.assertTrue(miners[0]["enabled"])
                 for key in config.RETIRED_MINER_KEYS:
@@ -5783,7 +5783,7 @@ class InstallAndConfigTests(unittest.TestCase):
                 self.assertEqual(found[0]["type"], "BM1370 601")
                 self.assertEqual(found[0]["nickname"], "goose")
                 self.assertTrue(found[0]["enabled"])
-                self.assertEqual(found[0]["max_freq"], 1100)
+                self.assertEqual(found[0]["max_freq"], 1250)
                 self.assertEqual(found[0]["start_volt"], 1150)
                 stored = config.get_miners()
                 self.assertEqual([miner["ip"] for miner in stored], ["192.168.0.3"])
@@ -6213,7 +6213,7 @@ class InstallAndConfigTests(unittest.TestCase):
         from dashboard import parse_autotuner_value
 
         self.assertEqual(parse_autotuner_value("min_freq", "50"), 350)
-        self.assertEqual(parse_autotuner_value("max_freq", "2000"), 1100)
+        self.assertEqual(parse_autotuner_value("max_freq", "2000"), 1250)
         self.assertEqual(parse_autotuner_value("start_freq", "700"), 700)
         self.assertEqual(parse_autotuner_value("min_volt", "900"), 1000)
         self.assertEqual(parse_autotuner_value("max_volt", "1600"), 1500)

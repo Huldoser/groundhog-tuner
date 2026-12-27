@@ -1104,7 +1104,7 @@ class SnapshotTests(unittest.TestCase):
         with temp_config():
             app = TunerDashboard()
             settings = app.get_global_settings()["settings"]
-            self.assertEqual(settings["vr_temp_tolerance"], 3)
+            self.assertEqual(settings["vr_temp_tolerance"], 2)
             self.assertNotIn("ceiling_soak_seconds", settings)
             settings["vr_temp_tolerance"] = 4
             saved = app.save_global_settings(settings)
