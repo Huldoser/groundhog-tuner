@@ -1,6 +1,6 @@
 # Tuning decisions
 
-This tuner was built for one setup: six repasted, custom-cooled Bitaxe Gamma 601 boards on one oversized 5 V supply (Mean Well RSP-320-5), run from a Windows ARM tablet. This file lists every choice made for that setup, why it was made, and what it should become so other boards, operating systems, and tuning goals can use the app.
+This tuner was built for one setup: six repasted, custom-cooled Bitaxe Gamma 601 boards on one oversized 5 V supply (Mean Well RSP-320-5). This file lists every choice made for that setup, why it was made, and what it should become so other boards, operating systems, and tuning goals can use the app.
 
 Hardware facts come from ESP-Miner (AxeOS) **v2.15.3**, the newest stable release on 2026-10-07. Each fact names the source file it came from.
 
@@ -118,7 +118,7 @@ What these mean for the tuner:
 | --- | --- | --- | --- | --- |
 | 1 | Supported boards | BM1370 on board 601 only (`is_gamma_601`) | The only board owned and tested | **Board:** every board in the table above tunes. 601 verified, the rest experimental (done) |
 | 2 | Firmware | Official AxeOS, v2.15.1 response shape | Behavior checked against that source (trip ratchet, fan keys) | **Rework:** official AxeOS from v2.11.0 (where `manualFanSpeed` replaced `fanspeed`) up to the newest tested. Forks refused (done) |
-| 3 | Operating system | Windows ARM tablet, 64-bit (x64) Python under emulation | pywebview's .NET helper does not load in ARM64 Python | **Keep** the relaunch on Windows ARM. Regular x64 Windows 10 and 11 start directly. Add macOS and Linux (done) |
+| 3 | Operating system | Windows on ARM, 64-bit (x64) Python under emulation | pywebview's .NET helper does not load in ARM64 Python | **Keep** the relaunch on Windows ARM. Regular x64 Windows 10 and 11 start directly. Add macOS and Linux (done) |
 | 4 | No server, Docker, Pi, or headless mode | A local file inside a window | Simple, and nothing listens on the network | **Keep** |
 | 5 | Where data lives | `config.json` and `history.db` beside the scripts | One portable folder | **Keep** for a source checkout. A packaged app uses the per-user data folder (done) |
 | 6 | Dependencies | Latest PyPI release, no upper bound, no pywebview GUI extras | Windows WebView2 is all the window needs | **Rework:** allow the Linux GTK or Qt backend (done) |
@@ -145,7 +145,7 @@ What these mean for the tuner:
 | 17 | Trip guard | Shed 20 MHz and 10 mV every 30 s inside the margin | Get ahead of the firmware's own cut | **Keep** |
 | 18 | Hysteresis | 2 °C on the ASIC and the regulator (tightened from 3 °C on 2026-12-27) | Stops flapping while staying closer to the thermal cap | **Keep** |
 | 19 | Size of a heat retreat | One step per 2 °C over (per tolerance band), plus one voltage step while errors are at most half the budget | A hot afternoon needs a bigger cut | **Keep** |
-| 20 | Climbing again after a wall | Once 2 °C cooler, or after 2 hours (tightened from 3 °C / 6 h on 2026-12-27) | Day and night with the windows open | **Keep** |
+| 20 | Climbing again after a wall | Once 2 °C cooler, or after 2 hours (tightened from 3 °C / 6 h on 2026-12-27) | The room temperature changes between day and night | **Keep** |
 | 21 | One-off raises of saved caps | Step 2 (repaste: 70 °C / 95 °C / 1500 mV) and step 3 (29 A) raised saved caps on load | This fleet's history | **Removed:** an update never changes a saved value. New defaults reach new miners only, and the file an older version saved is kept as `config.backup-vN.json` (done) |
 
 ## Power and wiring
@@ -193,12 +193,12 @@ What these mean for the tuner:
 | 44 | Pool status | stratum.ckpool.org:3336 (SV2) and public-pool.io:23330, hard-coded | This fleet's solo pools | **Rework:** show the pools the miners report, behind its own Internet switch, off in a new install (done) |
 | 45 | Network difficulty and block odds | mempool.space every 60 s | Solo-mining odds | **Option:** its own Internet switch, off in a new install (done) |
 | 46 | Firmware update notice | Stable ESP-Miner tags on GitHub | Stay on official releases | **Option:** its own Internet switch, off in a new install (done) |
-| 47 | Weather and history | Open-Meteo every 15 minutes, outdoor temperature | The miners breathe outdoor air through open windows | **Option:** opt in on first start (done) |
-| 48 | Device location | Windows location services, then one Nominatim lookup | A tablet with Location on | **Rework:** only when the user clicks **Use This Device's Location**, never on its own, rounded to about 1 km before it is saved or sent. Elsewhere, search for a city (done) |
+| 47 | Weather and history | Open-Meteo every 15 minutes, outdoor temperature | Outdoor temperature affects the room and the clocks | **Option:** opt in on first start (done) |
+| 48 | Device location | Windows location services, then one Nominatim lookup | A computer with Location on | **Rework:** only when the user clicks **Use This Device's Location**, never on its own, rounded to about 1 km before it is saved or sent. Elsewhere, search for a city (done) |
 | 49 | History sampling | Every 10 minutes, settled after 10 minutes, 3 °C bands, 92 days of backfill | Readable daily patterns | **Keep** |
 | 50 | Repaste date per miner | Drives "Since reset" | The fleet gets repasted | **Rework:** label it "Hardware change", for paste, cooler, or supply changes (done) |
-| 51 | Notifications | Windows toast only | Tablet | **Rework:** a notification on each OS (done) |
-| 52 | Window | Opens maximized, Windows fullscreen snapping | A tablet in a fixed spot | **Keep** on Windows. Plain maximize elsewhere (done) |
+| 51 | Notifications | Windows toast only | Windows was the only system | **Rework:** a notification on each OS (done) |
+| 52 | Window | Opens maximized, Windows fullscreen snapping | The window stays open on one screen | **Keep** on Windows. Plain maximize elsewhere (done) |
 | 53 | Alerts | Offline after 3 missed reads, weak Wi-Fi at −70 dBm, current shown amber within 1 A of the cap | Matches this network | **Keep** |
 | 54 | Network scan | Up to 1024 addresses, 32 at a time, starting from the local /24 | Home network | **Keep** |
 | 55 | Units and language | °C, English | The owner's preference | **Keep** for now. °F could be an option later |

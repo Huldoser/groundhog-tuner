@@ -213,7 +213,7 @@ class FleetTests(unittest.TestCase):
             "miners": [
                 dict(OLD_FLEET_MINER, ip=f"192.168.1.{100 + index}", nickname=name)
                 for index, name in enumerate(
-                    ["Opossumator", "Maximilian", "Naknak", "Evelina", "Moneypit"]
+                    ["alpha", "beta", "gamma", "delta", "epsilon"]
                 )
             ],
         }
@@ -240,7 +240,7 @@ class FleetTests(unittest.TestCase):
         for key in config.INTERNET_SWITCHES:
             self.assertTrue(loaded[key], key)
         self.assertEqual(loaded["default_mode"], "max_hashrate")
-        new = config.new_miner_record("BM1370 601", "192.168.1.105", "Goose", loaded)
+        new = config.new_miner_record("BM1370 601", "192.168.1.105", "zeta", loaded)
         expected_new = config.gamma_601_limits(loaded)
         self.assertEqual(
             {key: new[key] for key in expected_new},

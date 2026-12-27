@@ -94,7 +94,7 @@ def arch_from_platform(value):
 
 
 def interpreter_arch():
-    """Architecture of this Python build, not the tablet CPU."""
+    """Architecture of this Python build, not the computer's CPU."""
     return arch_from_platform(sysconfig.get_platform())
 
 
