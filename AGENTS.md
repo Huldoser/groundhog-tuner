@@ -81,6 +81,7 @@ Applies to `autotune.py`, `boards.py`, `modes.py`, `tools/simulate.py`, and thei
 
 - The session sets the fan from the miner's mode (`modes.fan_payload`): manual 100% in Max hashrate, AxeOS auto fan aiming 5°C under the ASIC cap in Balanced and Efficiency. `fan_matches` notices when AxeOS turned auto fan off after a trip, and the session puts it back.
 - Nothing learned is saved to `config.json` or read back from it, and `history.db` is for the dashboard only. A session opens at `live_start_clocks` (the clocks a healthy miner reports now, inside its limits) when `continue_from_live` is on, otherwise at the start clocks.
+- `stalled_sections` counts chip sections at rest while others hash. A stall restarts the miner at stock clocks (`recover_stalled`: voltage first, then the clock in small steps) and sets `stall_ceiling` for the session; it never raises voltage, and the heat and power limits stay active while a section is off.
 - With `fast_start` on, `ramp_session` jumps toward `RAMP_HEADROOM_C` under the caps before the fine-tuning loop starts. Its math is pure (`ramp_voltage`, `thermal_fit`, `ramp_target`) and gets `DecisionTests` cases like `decide_adjustment`.
 - Shared session tests run with `continue_from_live` and `fast_start` off; fast-start session tests turn `fast_start` on.
 

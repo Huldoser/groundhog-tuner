@@ -178,6 +178,7 @@ What these mean for the tuner:
 | 35 | Nothing learned is saved | Every session starts fresh | Weather, paste, and voltage change between runs | **Keep** |
 | 36 | Continue from the live clocks | On | A restart does not drop a healthy miner to stock | **Keep** |
 | 37 | Fast start | Aims 6 °C, 2 W, 1.5 A, and 0.05 V under the caps; adds 0.3 mV per MHz | The mV-per-MHz figure was measured on these miners at 525–955 MHz | **Board** for mV per MHz. **Mode** for the headroom, which grows with auto fan (done) |
+| 37a | Stalled chip section | Under 15% of the best section for 3 polls: restart at stock clocks, come back 15 MHz lower, and stay under that clock for the session | Seen on three 601s after 50–100 MHz jumps: 0% errors, hashrate at 75% or 50%, and voltage only added heat | **Keep** |
 | 38 | Multi-step climb | Up to 4 steps (20 MHz) at once | Reaches the ceiling faster while the chip is cool | **Keep** |
 | 39 | Fan | Manual 100% for the whole session | The room decides the clocks; maximum cooling | **Mode:** Max 100%. Balanced and Efficiency use AxeOS auto fan, and turn it back on after a trip (done) |
 | 40 | Timing | Reads every 5 s, tunes every 180 s, 3 s between miners at start | Fast enough; the stagger avoids writing to every miner at once | **Keep** |

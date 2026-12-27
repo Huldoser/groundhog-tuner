@@ -881,6 +881,26 @@ def board_hashrate_is_dead(info):
     return False
 
 
+def stalled_sections(info):
+    """How many hash sections of the chip stand still while others work.
+
+    AxeOS lists each ASIC's rate per section (`hashrateMonitor`). A section can
+    stop after a clock change while the rest keep hashing with few errors, so
+    the total only looks low. Voltage does not bring it back; a restart at stock
+    clocks does. Firmware without the list, or with every section at 0, gives 0.
+    """
+    monitor = info.get("hashrateMonitor") if isinstance(info, dict) else None
+    asics = monitor.get("asics") if isinstance(monitor, dict) else None
+    stalled = 0
+    for asic in asics if isinstance(asics, list) else []:
+        listed = asic.get("domains") if isinstance(asic, dict) else None
+        rates = [_as_float(rate) for rate in listed or []]
+        rates = [rate for rate in rates if rate is not None]
+        if rates and max(rates) > 0:
+            stalled += sum(rate < max(rates) * STALLED_SECTION_SHARE for rate in rates)
+    return stalled
+
+
 def pool_is_down(info):
     """True when AxeOS reports a pool difficulty that is not positive.
 
@@ -915,6 +935,17 @@ def minute_rate_failed(info):
 # setpoint has been confirmed for that long. hashRate_10m replaces it after
 # the clocks have been still for ten minutes.
 HASHRATE_SHORTFALL_RATIO = 0.85
+# A chip section under this share of the best one is standing still. Working
+# sections of a BM1370 read within about 40% of each other.
+STALLED_SECTION_SHARE = 0.15
+STALLED_POLLS = 3
+# Clocks given back when a section stops, and the wait for the miner to boot.
+STALL_BACKOFF_MHZ = 15
+STALL_RESTART_SECONDS = 60
+STALL_RETURN_STEP_MHZ = 10
+STALL_RETURN_STEP_SECONDS = 4
+# Restarts in a row that may fail to bring a section back.
+STALL_MAX_RESTARTS = 2
 HASHRATE_1M_SETTLE_SECONDS = 60
 HASHRATE_10M_SETTLE_SECONDS = 10 * 60
 # hashRate_1m is already a one-minute average. It has to sit still for longer
@@ -2081,6 +2112,32 @@ def restart_bitaxe(bitaxe_ip):
         return f"{bitaxe_ip} -> Error restarting system: {e}"
 
 
+def recover_stalled(bitaxe_ip, board, limits, back, stop_event, log_callback):
+    """Restart at stock clocks, then return to `back` gently.
+
+    A section stops when the clock outruns the voltage, and stays off through a
+    restart at raised clocks. So the voltage goes up first, then the clock in
+    small steps. Returns True once `back` is applied, False when the miner
+    refused a write, or None when tuning was stopped.
+    """
+    frequency, voltage = board.stock_clocks
+    frequency = _clamp(frequency, limits["min_freq"], limits["max_freq"])
+    voltage = _clamp(voltage, limits["min_volt"], limits["max_volt"])
+    log_callback(set_system_settings(bitaxe_ip, voltage, frequency), "info")
+    log_callback(restart_bitaxe(bitaxe_ip), "warning")
+    if _wait(stop_event, STALL_RESTART_SECONDS):
+        return None
+    for clock in [*range(frequency, back[0], STALL_RETURN_STEP_MHZ), back[0]]:
+        applied = set_system_settings(bitaxe_ip, back[1], clock)
+        if not settings_were_applied(applied):
+            log_callback(applied, "info")
+            return False
+        if _wait(stop_event, STALL_RETURN_STEP_SECONDS):
+            return None
+    log_callback(applied, "info")
+    return True
+
+
 def _numbers_match(reported, requested):
     reported_value = _as_float(reported)
     requested_value = _as_float(requested)
@@ -2513,6 +2570,7 @@ def _ramp_settle(
                 "power": _as_float(info.get("power")),
                 "input_voltage": normalize_input_voltage(info.get("voltage")),
                 "error": _as_float(info.get("errorPercentage")),
+                "stalled": stalled_sections(info),
             }
         )
         elapsed = time.time() - began
@@ -2531,6 +2589,7 @@ def _ramp_settle(
             "power": _mean(poll["power"] for poll in recent),
             "input_voltage": _mean(poll["input_voltage"] for poll in recent),
             "error": _mean(poll["error"] for poll in polls),
+            "stalled": min(poll["stalled"] for poll in recent),
         }
         return sample, info, ""
 
@@ -2538,12 +2597,14 @@ def _ramp_settle(
 def _ramp_quality(
     sample, info, max_error_percentage, settled_for, ratio=HASHRATE_SHORTFALL_RATIO
 ):
-    """ "dead", "errors", "low hashrate", or "" for a settled ramp reading.
+    """ "dead", "stalled", "errors", "low hashrate", or "" for a settled reading.
 
     `ratio` is the board's AxeOS self-test pass share (80% on a BM1368).
     """
     if board_hashrate_is_dead(info) and not pool_is_down(info):
         return "dead"
+    if sample.get("stalled"):
+        return "stalled"
     error = sample.get("error")
     budget = (
         DEFAULT_MAX_ERROR_PERCENTAGE
@@ -2645,6 +2706,22 @@ def ramp_session(
         )
         if quality == "dead":
             return finish(good or start, "stepped back after the board stopped hashing")
+        if quality == "stalled":
+            # More voltage only adds heat here.
+            log_callback(
+                f"{bitaxe_ip} -> Fast start: part of the chip stopped at "
+                f"{current[0]} MHz. Restarting at stock clocks.",
+                "warning",
+            )
+            back = good or start
+            if (
+                recover_stalled(
+                    bitaxe_ip, board, limits, back, stop_event, log_callback
+                )
+                is None
+            ):
+                return None
+            return finish(good or start, "stepped back after part of the chip stopped")
         if quality:
             raised = min(
                 int(limits["max_volt"]),
@@ -3119,6 +3196,10 @@ def monitor_and_adjust(
     asic_off_since = None
     asic_off_restarted = False
     fan_retry_at = 0.0
+    # The clock a chip section stopped at stays out for the whole session.
+    stall_ceiling = None
+    stalled_polls = 0
+    stall_restarts = 0
     setpoint_since = None
     last_accepted = None
     last_rejected = None
@@ -3600,6 +3681,60 @@ def monitor_and_adjust(
                     break
                 continue
 
+            if (
+                setpoint_since is not None
+                and now - setpoint_since >= HASHRATE_1M_SETTLE_SECONDS
+            ):
+                if stalled_sections(info):
+                    stalled_polls += 1
+                else:
+                    stalled_polls = 0
+                    stall_restarts = 0
+            if stalled_polls >= STALLED_POLLS and stall_restarts < STALL_MAX_RESTARTS:
+                stalled_polls = 0
+                stall_restarts += 1
+                stall_ceiling = max(
+                    limits["min_freq"], confirmed[0] - STALL_BACKOFF_MHZ
+                )
+                back = (stall_ceiling, confirmed[1])
+                log_callback(
+                    f"{bitaxe_ip} -> Part of the chip stopped at {confirmed[0]} MHz. "
+                    f"Restarting at stock clocks, then {back[0]} MHz.",
+                    "warning",
+                )
+                _publish_status(
+                    bitaxe_ip,
+                    phase=phase,
+                    wall_type=limit_wall,
+                    reason="chip section stopped",
+                )
+                returned = recover_stalled(
+                    bitaxe_ip, board, limits, back, event, log_callback
+                )
+                if returned is None:
+                    break
+                probe = None
+                pending = back if returned else None
+                setpoint_since = None
+                error_samples.clear()
+                hashrate_history.clear()
+                rolling_hashrate.clear()
+                last_accepted = None
+                last_rejected = None
+                last_reasons = None
+                reject_sample.reset()
+                settle_until = time.time() + refresh_interval
+                last_tune_time = time.time()
+                continue
+            if stalled_polls == STALLED_POLLS:
+                # Restarts did not help. The limits below still step it down.
+                log_callback(
+                    f"{bitaxe_ip} -> Part of the chip is still stopped after "
+                    f"{stall_restarts} restarts. Not climbing. Unplug the miner for "
+                    "a minute, then start again.",
+                    "error",
+                )
+
             # The table shows each sample. Log phase changes, limit hits, restarts, and errors.
             expected_hashrate = expected_hashrate_from_info(
                 info, confirmed[0] if confirmed else start_frequency
@@ -3748,7 +3883,8 @@ def monitor_and_adjust(
                         expected_hashrate,
                         board.asic.self_test_ratio,
                     )
-            if pool_is_down(info):
+            if pool_is_down(info) or stalled_polls:
+                # Voltage would not fix either one.
                 hashrate_short = False
 
             error_budget = max_error_percentage
@@ -4352,6 +4488,10 @@ def monitor_and_adjust(
             climb_cap = limits["max_freq"]
             if hash_ceiling is not None:
                 climb_cap = min(climb_cap, hash_ceiling)
+            if stall_ceiling is not None:
+                climb_cap = min(climb_cap, stall_ceiling)
+            if stalled_polls:
+                climb_cap = min(climb_cap, confirmed[0])
             decision = {
                 "min_freq": limits["min_freq"],
                 "max_freq": climb_cap,
@@ -4542,6 +4682,10 @@ def monitor_and_adjust(
             climb_cap = limits["max_freq"]
             if hash_ceiling is not None:
                 climb_cap = min(climb_cap, hash_ceiling)
+            if stall_ceiling is not None:
+                climb_cap = min(climb_cap, stall_ceiling)
+            if stalled_polls:
+                climb_cap = min(climb_cap, confirmed[0])
             # decide_adjustment already stops at climb_cap; this guards a change there.
             if (
                 phase == "climb"

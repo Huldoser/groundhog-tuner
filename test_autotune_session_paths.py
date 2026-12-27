@@ -123,6 +123,166 @@ def _stopped(run):
     return any(line.endswith("Autotuning stopped.") for line in run.logs)
 
 
+def _sections(*rates):
+    return {"hashrateMonitor": {"asics": [{"domains": list(rates)}]}}
+
+
+class StalledSectionTests(unittest.TestCase):
+    """A chip section that stops hashing while the others work."""
+
+    RUNTIME = dict(FAST_CONFIG, monitor_interval=5, refresh_interval=90)
+
+    def _run(self, reading, runtime=None, refuse=None, on_restart=None, **kwargs):
+        restarts = []
+
+        def restart(ip):
+            restarts.append((miner.frequency, miner.voltage))
+            if on_restart is not None:
+                on_restart()
+            return f"{ip} -> Restart initiated."
+
+        miner = FakeMiner(frequency=700, voltage=1200, reading=reading, refuse=refuse)
+        run = run_session(
+            self,
+            miner,
+            runtime=dict(runtime or self.RUNTIME, continue_from_live=True),
+            patches=[mock.patch.object(autotune, "restart_bitaxe", restart)],
+            min_freq=400,
+            max_freq=800,
+            max_volt=1300,
+            **kwargs,
+        )
+        return run, miner, restarts
+
+    def test_counting_sections(self):
+        for info, stalled in (
+            (None, 0),
+            ({}, 0),
+            ({"hashrateMonitor": {"asics": None}}, 0),
+            ({"hashrateMonitor": {"asics": [None, {"domains": None}]}}, 0),
+            (_sections(0, 0, 0, 0), 0),
+            (_sections(503, 344, 408, 438), 0),
+            (_sections(420, 0, 485, 490), 1),
+            (_sections(584, 0, None, 2.1), 2),
+        ):
+            with self.subTest(info=info):
+                self.assertEqual(autotune.stalled_sections(info), stalled)
+
+    def test_a_stall_restarts_at_stock_and_stays_under_that_clock(self):
+        stopped = [True]
+        run, miner, restarts = self._run(
+            lambda miner: _sections(400, 0 if stopped[0] else 400, 400, 400),
+            on_restart=lambda: stopped.__setitem__(0, False),
+            seconds=3000,
+        )
+        self.assertEqual(restarts, [(525, 1150)])
+        self.assertIn((685, 1200), miner.writes)
+        after = miner.writes[miner.writes.index((685, 1200)) :]
+        self.assertLessEqual(max(clock for clock, _volts in after), 685)
+
+    def test_a_section_that_stays_off_never_raises_voltage(self):
+        run, miner, restarts = self._run(
+            lambda miner: dict(_sections(400, 0, 400, 400), hashRate_1m=1000),
+            seconds=3000,
+        )
+        self.assertEqual(len(restarts), autotune.STALL_MAX_RESTARTS)
+        noted = [line for line in run.logs if "still stopped after" in line]
+        self.assertEqual(len(noted), 1)
+        self.assertLessEqual(max(volts for _clock, volts in miner.writes), 1200)
+
+    def test_heat_still_steps_down_when_a_section_stays_off(self):
+        polls = []
+
+        def reading(miner):
+            polls.append(miner.frequency)
+            return dict(
+                _sections(400, 0, 400, 400), temp=66 if len(polls) > 120 else 40
+            )
+
+        _run, miner, _restarts = self._run(reading, seconds=3000)
+        self.assertLess(miner.frequency, 670)
+
+    def test_a_refused_write_after_the_restart(self):
+        run, miner, _restarts = self._run(
+            lambda miner: _sections(400, 0, 400, 400),
+            refuse=lambda frequency, voltage: frequency == 685,
+            seconds=3000,
+            stop_on_log="refused",
+        )
+        self.assertTrue(_stopped(run))
+        self.assertEqual((miner.frequency, miner.voltage), (675, 1200))
+
+    def test_a_stop_during_the_restart(self):
+        run, miner, restarts = self._run(
+            lambda miner: _sections(400, 0, 400, 400),
+            seconds=3000,
+            stop_on_log="Restart initiated",
+        )
+        self.assertEqual(len(restarts), 1)
+        self.assertTrue(_stopped(run))
+        self.assertEqual(miner.writes[-1], (525, 1150))
+
+    def test_the_way_back_raises_voltage_before_the_clock(self):
+        _run, miner, _restarts = self._run(
+            lambda miner: _sections(400, 0, 400, 400), seconds=400
+        )
+        start = miner.writes.index((525, 1150))
+        self.assertEqual(
+            miner.writes[start + 1 : start + 4],
+            [(525, 1200), (535, 1200), (545, 1200)],
+        )
+
+    def test_a_stop_on_the_way_back(self):
+        writes = []
+
+        def refuse(frequency, voltage):
+            writes.append((frequency, voltage))
+            return False
+
+        event = threading.Event()
+        waits = iter([False, False, True])
+        with (
+            mock.patch.object(autotune, "_wait", lambda *_: next(waits)),
+            mock.patch.object(autotune, "restart_bitaxe", lambda ip: "ok"),
+            mock.patch.object(
+                autotune,
+                "set_system_settings",
+                lambda ip, volt, freq: refuse(freq, volt) or "ok",
+            ),
+        ):
+            result = autotune.recover_stalled(
+                "a",
+                autotune.GAMMA_601,
+                {"min_freq": 400, "max_freq": 800, "min_volt": 1000, "max_volt": 1300},
+                (700, 1200),
+                event,
+                lambda message, level="info": None,
+            )
+        self.assertIsNone(result)
+        self.assertEqual(writes, [(525, 1150), (525, 1200), (535, 1200)])
+
+    def test_the_fast_start_steps_back_instead_of_raising_voltage(self):
+        def reading(miner):
+            stopped = miner.frequency > 700
+            return dict(_sections(400, 0 if stopped else 400, 400, 400), power=15)
+
+        runtime = dict(self.RUNTIME, fast_start=True)
+        run, miner, restarts = self._run(reading, runtime=runtime, seconds=400)
+        self.assertEqual(restarts[0], (525, 1150))
+        self.assertTrue(any("after part of the chip stopped" in x for x in run.logs))
+        self.assertFalse(any("Raising voltage" in line for line in run.logs))
+
+    def test_a_stop_during_the_fast_start_restart(self):
+        runtime = dict(self.RUNTIME, fast_start=True)
+        run, _miner, _restarts = self._run(
+            lambda miner: _sections(400, 0, 400, 400),
+            runtime=runtime,
+            seconds=3000,
+            stop_on_log="Restart initiated",
+        )
+        self.assertTrue(_stopped(run))
+
+
 class OpeningTests(unittest.TestCase):
     def test_a_stop_just_after_the_stagger_reads_nothing(self):
         miner = FakeMiner()
