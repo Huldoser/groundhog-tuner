@@ -1178,7 +1178,7 @@ def firmware_update_version(installed, stable):
 def firmware_check_due(last_checked, now):
     """True before the first check, then once after local noon if that noon is still unchecked.
 
-    A noon missed while the tablet slept is caught the next time this runs, still once that day.
+    A noon missed while the computer slept is caught the next time this runs, still once that day.
     """
     if last_checked is None:
         return True
