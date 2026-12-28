@@ -73,7 +73,7 @@ Each miner has a mode. You pick one for new miners on first start (or in **Globa
 
 | Mode | Goal | Fan | Voltage ceiling | Default caps |
 | --- | --- | --- | --- | --- |
-| **Max hashrate** | Most hashrate | Manual 100% | The board's hard cap (1500 mV on a Gamma 601) | 71 °C ASIC / 100 °C regulator on a Gamma 601; 70 °C / 95 °C otherwise |
+| **Max hashrate** | Most hashrate | Manual 100% | The board's hard cap (1500 mV on a Gamma 601) | 68 °C ASIC, 95 °C regulator |
 | **Balanced** | More hashrate inside stock-cooler temperatures | AxeOS auto | The top AxeOS preset | 65 °C ASIC, 85 °C regulator, regulator warning current |
 | **Efficiency** | Lowest J/TH | AxeOS auto | Stock voltage | 65 °C ASIC, 85 °C regulator |
 
@@ -233,7 +233,7 @@ A miner shows as offline after three missed reads in a row (about 15 seconds). O
 
 The Gamma 601 limits come from six repasted, custom-cooled boards on one Mean Well RSP-320-5 (5 V, 60 A):
 
-- **Gamma 601 Max preset:** 71 °C ASIC, 100 °C regulator, up to 1500 mV and 1250 MHz, 29 A core current and a 2.5% chip-error budget. These are limits, not measured performance or recommended targets for other setups.
+- **Gamma 601 Max preset:** 68 °C ASIC, 95 °C regulator, up to 1500 mV and 1250 MHz, 29 A core current and a 2.5% chip-error budget. These are limits, not measured performance or recommended targets for other setups.
 - **Power:** 47 W per miner by default. Gamma's AxeOS estimate is regulator output plus 5 W, not power measured at the plug. Individual caps do not guarantee that a shared supply or its wiring can handle the load.
 - **Input floor:** 4.9 V, because the 5 V input sags in the wiring.
 

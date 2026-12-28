@@ -51,6 +51,7 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(
             modes.preset_limits(modes.MAX_HASHRATE, boards.GAMMA_601, fleet), fleet
         )
+        self.assertEqual((fleet["max_temp"], fleet["max_vr_temp"]), (68, 95))
 
     def test_balanced_and_efficiency_on_a_gamma(self):
         balanced = modes.preset_limits(modes.BALANCED, boards.GAMMA_601)
@@ -68,7 +69,7 @@ class PresetTests(unittest.TestCase):
     def test_max_on_an_unverified_board_stays_inside_its_presets(self):
         supra = modes.preset_limits(modes.MAX_HASHRATE, SUPRA_402)
         self.assertEqual((supra["max_freq"], supra["max_volt"]), (860, 1300))
-        self.assertEqual((supra["max_temp"], supra["max_vr_temp"]), (70, 95))
+        self.assertEqual((supra["max_temp"], supra["max_vr_temp"]), (68, 95))
         self.assertEqual(supra["max_core_amps"], 29.0)
 
     def test_a_board_without_sensors_gets_blank_caps_in_every_mode(self):

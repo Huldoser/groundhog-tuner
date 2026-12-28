@@ -2,7 +2,7 @@
     "voltage_step": 10,
     "frequency_step": 5,
     "monitor_interval": 5,
-    "default_target_temp": 71,
+    "default_target_temp": 68,
     "temp_tolerance": 2,
     "vr_temp_tolerance": 2,
     "refresh_interval": 180,
