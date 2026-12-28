@@ -27,8 +27,8 @@
         "vr_level": "",
         "error_alert": false,
         "watts_alert": false,
-        "watts_title": "Core current 5.3 A of 29 A",
-        "amps": "5.3",
+        "watts_title": "Core current 18.0 A of 29 A",
+        "amps": "18.0",
         "amps_level": "",
         "vin_alert": false,
         "floor_alert": false,
@@ -79,8 +79,8 @@
         "vr_level": "",
         "error_alert": false,
         "watts_alert": false,
-        "watts_title": "Core current 3.9 A of 25 A",
-        "amps": "3.9",
+        "watts_title": "Core current 12.5 A of 25 A",
+        "amps": "12.5",
         "amps_level": "",
         "vin_alert": false,
         "floor_alert": false,
@@ -131,8 +131,8 @@
         "vr_level": "",
         "error_alert": false,
         "watts_alert": false,
-        "watts_title": "Core current 2.5 A of 25 A",
-        "amps": "2.5",
+        "watts_title": "Core current 7.0 A of 25 A",
+        "amps": "7.0",
         "amps_level": "",
         "vin_alert": false,
         "floor_alert": false,
@@ -278,7 +278,6 @@
         }
       ]
     },
-    "weather": null,
     "fleet": {
       "online": 3,
       "offline": 1,
@@ -288,7 +287,7 @@
       "watts": "59.99",
       "jth": "13.76",
       "odds": "1 in 4.45k",
-      "odds_title": "Chance to find a block solo\nDay 1 in 1.62M\nMonth 1 in 54.11k\nYear 1 in 4.45k (0.022%)\nAverage wait about 4,447 years"
+      "odds_title": "Chance to find a block solo\nDay 1 in 1.62M\nMonth 1 in 54.11k\nYear 1 in 4.45k (0.022%)\nAverage wait about 4,447 years\nAssumes constant hashrate and difficulty. Past best shares don't change these odds."
     },
     "scan_range": {
       "start": "172.30.242.1",
@@ -307,15 +306,15 @@
         "fields": {
           "min_freq": "350",
           "start_freq": "525",
-          "max_freq": "1100",
+          "max_freq": "1250",
           "min_volt": "1000",
           "start_volt": "1150",
           "max_volt": "1500",
-          "max_temp": "70",
-          "max_watts": "50",
-          "max_vr_temp": "95",
+          "max_temp": "71",
+          "max_watts": "47",
+          "max_vr_temp": "100",
           "min_input_voltage": "4.9",
-          "max_error_percentage": "2.0",
+          "max_error_percentage": "2.5",
           "max_droop_mv": "40",
           "max_core_amps": "29.0"
         },
@@ -325,22 +324,22 @@
           "max_hashrate": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1500",
-            "max_temp": "70",
-            "max_watts": "50",
-            "max_vr_temp": "95",
+            "max_temp": "71",
+            "max_watts": "47",
+            "max_vr_temp": "100",
             "min_input_voltage": "4.9",
-            "max_error_percentage": "2.0",
+            "max_error_percentage": "2.5",
             "max_droop_mv": "40",
             "max_core_amps": "29.0"
           },
           "balanced": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1250",
@@ -355,7 +354,7 @@
           "efficiency": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1150",
@@ -371,7 +370,7 @@
         "custom": false,
         "experimental": false,
         "unused": [],
-        "freq_hint": "Frequency stays 350\u20131100 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
+        "freq_hint": "Frequency stays 350\u20131250 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
         "volt_hint": "Voltage stays 1000\u20131500 mV. 1000 is the lowest BM1370 voltage preset.",
         "amps_note": "At most 29 A. The regulator shuts down with no retry at 30 A."
       },
@@ -383,7 +382,7 @@
         "fields": {
           "min_freq": "350",
           "start_freq": "525",
-          "max_freq": "1100",
+          "max_freq": "1250",
           "min_volt": "1000",
           "start_volt": "1150",
           "max_volt": "1250",
@@ -401,22 +400,22 @@
           "max_hashrate": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1500",
-            "max_temp": "70",
-            "max_watts": "50",
-            "max_vr_temp": "95",
+            "max_temp": "71",
+            "max_watts": "47",
+            "max_vr_temp": "100",
             "min_input_voltage": "4.9",
-            "max_error_percentage": "2.0",
+            "max_error_percentage": "2.5",
             "max_droop_mv": "40",
             "max_core_amps": "29.0"
           },
           "balanced": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1250",
@@ -431,7 +430,7 @@
           "efficiency": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1150",
@@ -447,7 +446,7 @@
         "custom": false,
         "experimental": false,
         "unused": [],
-        "freq_hint": "Frequency stays 350\u20131100 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
+        "freq_hint": "Frequency stays 350\u20131250 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
         "volt_hint": "Voltage stays 1000\u20131500 mV. 1000 is the lowest BM1370 voltage preset.",
         "amps_note": "At most 29 A. The regulator shuts down with no retry at 30 A."
       },
@@ -459,7 +458,7 @@
         "fields": {
           "min_freq": "350",
           "start_freq": "525",
-          "max_freq": "1100",
+          "max_freq": "1250",
           "min_volt": "1000",
           "start_volt": "1150",
           "max_volt": "1150",
@@ -477,22 +476,22 @@
           "max_hashrate": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1500",
-            "max_temp": "70",
-            "max_watts": "50",
-            "max_vr_temp": "95",
+            "max_temp": "71",
+            "max_watts": "47",
+            "max_vr_temp": "100",
             "min_input_voltage": "4.9",
-            "max_error_percentage": "2.0",
+            "max_error_percentage": "2.5",
             "max_droop_mv": "40",
             "max_core_amps": "29.0"
           },
           "balanced": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1250",
@@ -507,7 +506,7 @@
           "efficiency": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1150",
@@ -523,7 +522,7 @@
         "custom": false,
         "experimental": false,
         "unused": [],
-        "freq_hint": "Frequency stays 350\u20131100 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
+        "freq_hint": "Frequency stays 350\u20131250 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
         "volt_hint": "Voltage stays 1000\u20131500 mV. 1000 is the lowest BM1370 voltage preset.",
         "amps_note": "At most 29 A. The regulator shuts down with no retry at 30 A."
       },
@@ -535,7 +534,7 @@
         "fields": {
           "min_freq": "350",
           "start_freq": "525",
-          "max_freq": "1100",
+          "max_freq": "1250",
           "min_volt": "1000",
           "start_volt": "1150",
           "max_volt": "1250",
@@ -553,22 +552,22 @@
           "max_hashrate": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1500",
-            "max_temp": "70",
-            "max_watts": "50",
-            "max_vr_temp": "95",
+            "max_temp": "71",
+            "max_watts": "47",
+            "max_vr_temp": "100",
             "min_input_voltage": "4.9",
-            "max_error_percentage": "2.0",
+            "max_error_percentage": "2.5",
             "max_droop_mv": "40",
             "max_core_amps": "29.0"
           },
           "balanced": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1250",
@@ -583,7 +582,7 @@
           "efficiency": {
             "min_freq": "350",
             "start_freq": "525",
-            "max_freq": "1100",
+            "max_freq": "1250",
             "min_volt": "1000",
             "start_volt": "1150",
             "max_volt": "1150",
@@ -599,7 +598,7 @@
         "custom": false,
         "experimental": false,
         "unused": [],
-        "freq_hint": "Frequency stays 350\u20131100 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
+        "freq_hint": "Frequency stays 350\u20131250 MHz on this board. 350 is the lowest BM1370 preset in AxeOS.",
         "volt_hint": "Voltage stays 1000\u20131500 mV. 1000 is the lowest BM1370 voltage preset.",
         "amps_note": "At most 29 A. The regulator shuts down with no retry at 30 A."
       }
@@ -618,7 +617,7 @@
       {
         "key": "efficiency",
         "name": "Efficiency",
-        "summary": "Lowest J/TH. Voltage never goes over stock and is trimmed down; chip errors cost a clock, not more voltage. AxeOS auto fan."
+        "summary": "Lowest J/TH. The preset caps voltage at stock. Chip errors lower frequency rather than raising voltage. AxeOS auto fan."
       }
     ]
   }

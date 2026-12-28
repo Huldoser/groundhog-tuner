@@ -66,8 +66,8 @@ _config_corrupt = False
 # stay inside this. 350 MHz is the lowest BM1370 clock in the AxeOS preset
 # lists (GammaDuo); the Gamma list itself starts at 400. The API will store a
 # lower number; this app will not. Voltage stays at 1000 mV, the lowest BM1370
-# voltage preset. The tuner sheds voltage only after frequency is already at
-# its floor, so a lower voltage is not used to settle a weak chip.
+# voltage preset. Voltage can drop during trimming, thermal retreats and
+# trip protection as well as at the frequency floor.
 HARD_MIN_FREQ = GAMMA_601.limits.min_freq
 HARD_MAX_FREQ = GAMMA_601.limits.max_freq
 HARD_MIN_VOLT = GAMMA_601.limits.min_volt
@@ -82,9 +82,10 @@ DEFAULT_MAX_DROOP_MV = modes.DEFAULT_MAX_DROOP_MV
 # At 1.4 V, 29 A is also about 46 W at the 5 V plug.
 DEFAULT_MAX_CORE_AMPS = 29.0
 HARD_MAX_CORE_AMPS = GAMMA_601.limits.max_core_amps
-# Settings and learned values an older version saved. Each session now starts
-# fresh, so they are dropped on load and save.
+# Obsolete settings and learned values, dropped on load and save.
 RETIRED_GLOBAL_KEYS = (
+    "location",
+    "weather_enabled",
     "daily_reset_enabled",
     "daily_reset_time",
     "ceiling_soak_seconds",
@@ -429,13 +430,14 @@ def _record_limits_version(config):
     return True
 
 
-# Bumped when saved miner records gain a field older versions did not write.
+# Bumped when the saved config format changes.
 # 1: each miner records its board. 2: each miner records its mode, and a
 # config saved before the first-run setup existed counts as set up.
 # 3: each internet read has its own switch, and an older config keeps them on.
-CONFIG_VERSION = 3
+# 4: retire the weather toggle and location through RETIRED_GLOBAL_KEYS.
+CONFIG_VERSION = 4
 
-# Reads that leave the local network, besides outdoor weather. A new config
+# Reads that leave the local network. A new config
 # has them off until the first-run setup or Global Settings turns them on.
 INTERNET_SWITCHES = (
     "network_stats_enabled",
@@ -481,9 +483,7 @@ def _record_boards(config):
     if version < 2:
         config.setdefault("default_mode", modes.MAX_HASHRATE)
         config.setdefault("setup_done", True)
-        config.setdefault("weather_enabled", True)
-    # Always true until CONFIG_VERSION passes 3.
-    if version < 3:  # pragma: no branch
+    if version < 3:
         for key in INTERNET_SWITCHES:
             config.setdefault(key, True)
     config["config_version"] = CONFIG_VERSION
@@ -562,9 +562,9 @@ def board_limits(board, config=None, mode=None):
     """Caps for a new miner on this board in `mode` (see new_miner_mode).
 
     Max on a 601 is the custom-cooled fleet's own preset. Every other preset
-    comes from modes.preset_limits and stays inside the board's AxeOS presets
-    when nobody has verified the board. A limit the board has no sensor for
-    is saved blank.
+    comes from modes.preset_limits. Experimental boards can exceed the top
+    frequency preset, but not the top voltage preset. A limit the board has
+    no sensor for is saved blank.
     """
     board = board or GAMMA_601
     chosen = new_miner_mode(board, config, mode)
@@ -626,14 +626,13 @@ def get_default_config():
         "temp_tolerance": 2,
         "vr_temp_tolerance": 2,
         "refresh_interval": 180,
-        "fast_start": True,
+        "fast_start": False,
         "continue_from_live": True,
         "limits_version": LIMITS_VERSION,
         "config_version": CONFIG_VERSION,
         # The first-run setup sets these.
         "default_mode": modes.DEFAULT_MODE,
         "setup_done": False,
-        "weather_enabled": False,
         "network_stats_enabled": False,
         "pool_check_enabled": False,
         "firmware_check_enabled": False,

@@ -145,6 +145,7 @@ class DisplayHelperTests(unittest.TestCase):
         self.assertEqual(format_difficulty("270M"), "-")
         self.assertEqual(format_difficulty(True), "-")
         self.assertEqual(difficulty_title(49224525), "49224525")
+        self.assertEqual(difficulty_title("9007199254740993"), "9007199254740993")
         self.assertEqual(difficulty_title("270M"), "")
         self.assertEqual(format_shares(4768, 13), "4768/13")
         self.assertEqual(format_shares(None, 0), "-")
@@ -257,7 +258,8 @@ class DisplayHelperTests(unittest.TestCase):
             "Day 1 in 916.58k\n"
             "Month 1 in 30.55k\n"
             "Year 1 in 2.51k (0.040%)\n"
-            "Average wait about 2,511 years",
+            "Average wait about 2,511 years\n"
+            "Assumes constant hashrate and difficulty. Past best shares don't change these odds.",
         )
         self.assertEqual(dashboard.format_block_odds(None), ("-", ""))
 
@@ -656,7 +658,7 @@ class SnapshotTests(unittest.TestCase):
 
         controls = app.get_snapshot(0)["controls"]
         self.assertEqual(controls["status"], "idle")
-        self.assertEqual(controls["status_label"], "Idle")
+        self.assertEqual(controls["status_label"], "Monitoring")
         self.assertTrue(controls["reset_enabled"])
         self.assertNotIn("start_label", controls)
         self.assertIn("525 MHz", app.get_snapshot(0)["prompts"]["baseline"])
@@ -925,7 +927,7 @@ class SnapshotTests(unittest.TestCase):
             autotune._clear_miner_status(skipped_ip)
             autotune._clear_miner_status(live_ip)
 
-    def test_blank_limit_disables_the_miner_and_frequency_is_clamped(self):
+    def test_blank_limit_cannot_disable_a_miner_and_frequency_is_clamped(self):
         miner = {
             "ip": "10.0.0.8",
             "nickname": "Alpha",
@@ -961,7 +963,13 @@ class SnapshotTests(unittest.TestCase):
                     {"ip": "10.0.0.8", "enabled": True, "fields": fields},
                 ]
             )
-            self.assertTrue(cleared["ok"])
+            self.assertFalse(cleared["ok"])
+            self.assertIn("max temp", cleared["message"])
+            self.assertEqual(config.get_miners()[0], stored)
+            disabled = app.save_autotuner_settings(
+                [{"ip": miner["ip"], "enabled": False, "fields": fields}]
+            )
+            self.assertTrue(disabled["ok"])
             stored = config.get_miners()[0]
             self.assertEqual(stored["max_temp"], "")
             self.assertFalse(stored["enabled"])
@@ -1080,25 +1088,22 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn('data-view="limits"', html)
         self.assertIn('id="limits-view"', html)
 
-    def test_fast_start_is_on_by_default_and_saves(self):
+    def test_fast_start_requires_opt_in_and_omitted_switches_keep_their_values(self):
         with temp_config():
             app = TunerDashboard()
             settings = app.get_global_settings()["settings"]
-            self.assertTrue(settings["fast_start"])
-            settings["fast_start"] = False
-            self.assertTrue(app.save_global_settings(settings)["ok"])
-            self.assertFalse(config.load_config()["fast_start"])
-            self.assertFalse(app.get_global_settings()["settings"]["fast_start"])
+            self.assertFalse(settings["fast_start"])
             self.assertTrue(settings["continue_from_live"])
-            settings["continue_from_live"] = False
-            self.assertTrue(app.save_global_settings(settings)["ok"])
-            self.assertFalse(config.load_config()["continue_from_live"])
-            # A page that does not send a switch leaves it on.
-            settings.pop("continue_from_live")
-            settings.pop("fast_start")
-            self.assertTrue(app.save_global_settings(settings)["ok"])
-            self.assertTrue(config.load_config()["fast_start"])
-            self.assertTrue(config.load_config()["continue_from_live"])
+            for fast in (True, False):
+                settings["fast_start"] = fast
+                settings["continue_from_live"] = False
+                self.assertTrue(app.save_global_settings(settings)["ok"])
+                settings.pop("continue_from_live")
+                settings.pop("fast_start")
+                self.assertTrue(app.save_global_settings(settings)["ok"])
+                saved = app.get_global_settings()["settings"]
+                self.assertIs(saved["fast_start"], fast)
+                self.assertFalse(saved["continue_from_live"])
 
     def test_global_settings_save_vr_tolerance(self):
         with temp_config():
@@ -1751,7 +1756,9 @@ class SnapshotTests(unittest.TestCase):
         DashboardApi(app).get_snapshot(0, True)
         self.assertTrue(app._focused)
 
-    def test_cooled_overheat_is_cleared_and_a_healthy_sample_drops_both_warnings(self):
+    def test_monitor_only_reports_a_cooled_trip_and_a_healthy_sample_clears_alerts(
+        self,
+    ):
         app = TunerDashboard()
         app._rows = [blank_miner_row("Alpha", "10.0.0.8")]
         stored = {"nickname": "Alpha", "max_temp": 68, "max_vr_temp": 88}
@@ -1773,7 +1780,7 @@ class SnapshotTests(unittest.TestCase):
             mock.patch("dashboard.load_config", return_value={}),
         ):
             app.refresh_once()
-        patch.assert_called_once_with("10.0.0.8", {"overheat_mode": 0})
+        patch.assert_not_called()
         latched = app.get_snapshot(0)["miners"][0]
         self.assertTrue(latched["overheat"])
         self.assertTrue(latched["power_fault"])
@@ -1806,8 +1813,20 @@ class SnapshotTests(unittest.TestCase):
     def test_failed_overheat_clear_is_logged_once_until_the_flag_reads_clear(self):
         app = TunerDashboard()
         app._rows = [blank_miner_row("Alpha", "10.0.0.8")]
-        stored = {"nickname": "Alpha", "max_temp": 68, "max_vr_temp": 88}
+        app.running = True
+        app._miner_stops["10.0.0.8"] = threading.Event()
+        app.threads = [mock.Mock(miner_ip="10.0.0.8")]
+        stored = {
+            "nickname": "Alpha",
+            "max_temp": 68,
+            "max_vr_temp": 88,
+            "enabled": True,
+            "board": "601",
+        }
         cool = {
+            "ASICModel": "BM1370",
+            "boardVersion": "601",
+            "version": "v2.15.3",
             "overheat_mode": 1,
             "temp": 45,
             "vrTemp": 40,
@@ -1935,15 +1954,6 @@ class SnapshotTests(unittest.TestCase):
             self.assertIn("failure", line["text"])
 
 
-MOOSE_JAW = {
-    "name": "Moose Jaw, Saskatchewan, Canada",
-    "latitude": 50.40005,
-    "longitude": -105.53445,
-    "timezone": "America/Regina",
-    "source": "search",
-}
-
-
 def _gamma(ip, name):
     return config.new_miner_record("BM1370 601", ip, name, config.get_default_config())
 
@@ -1963,8 +1973,6 @@ class HistoryScreenTests(unittest.TestCase):
                         "frequency": 550,
                         "voltage": 1150,
                         "settled": 1,
-                        "outdoor_temp": 9.0,
-                        "weather_code": 0,
                     }
                     for ip, rate in (("10.0.0.8", 1000.0), ("10.0.0.9", 900.0))
                 ]
@@ -1984,7 +1992,6 @@ class HistoryScreenTests(unittest.TestCase):
             self.assertEqual([miner["slot"] for miner in result["miners"]], [0, 1])
             self.assertEqual(result["best"]["value"], 1900.0)
             self.assertEqual(set(result["series"]), {"10.0.0.8", "10.0.0.9"})
-            self.assertIsNone(result["location"])
             one = app.get_history({"ip": "10.0.0.9", "period": "24h"})
             self.assertEqual(one["best"]["value"], 900.0)
             self.assertEqual(set(one["series"]), {"10.0.0.9"})
@@ -2055,132 +2062,35 @@ class HistoryScreenTests(unittest.TestCase):
                 "power": 17,
                 "uptimeSeconds": 9000,
             }
-            app._weather_now = {"outdoor_temp": 7.5, "fetched_at": clock["now"]}
             app._apply_results([("10.0.0.8", info)])
             clock["now"] += history.SAMPLE_SECONDS
-            app._weather_now["fetched_at"] = clock["now"]
             app._apply_results([("10.0.0.8", info)])
             rows = history.load_samples()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["name"], "Alpha")
-        self.assertEqual(rows[0]["outdoor_temp"], 7.5)
         self.assertEqual(rows[0]["settled"], 1)
 
 
-class WeatherLocationTests(unittest.TestCase):
-    def test_saving_a_place_stores_it_and_reads_the_weather(self):
+class RetiredWeatherTests(unittest.TestCase):
+    def test_dashboard_and_bridge_no_longer_expose_weather_or_location(self):
         with temp_config():
             app = TunerDashboard()
-            with mock.patch.object(app, "_refresh_weather_if_due") as refresh:
-                saved = DashboardApi(app).save_location(dict(MOOSE_JAW))
-                self.assertTrue(saved["ok"])
-                for _ in range(40):
-                    if refresh.called:
-                        break
-                    time.sleep(0.02)
-            self.assertEqual(config.load_config()["location"], MOOSE_JAW)
-            self.assertEqual(app.get_location()["location"], MOOSE_JAW)
-            refresh.assert_called_with(force=True)
-            rejected = app.save_location({"name": "Mars", "latitude": 200})
-            self.assertFalse(rejected["ok"])
-
-    def test_search_failures_come_back_as_notices(self):
-        with temp_config():
-            app = TunerDashboard()
-            with mock.patch("dashboard.weather.search_places", return_value=[]):
-                empty = app.search_location("Atlantis")
-            self.assertFalse(empty["ok"])
-            self.assertIn("Atlantis", empty["message"])
-            with mock.patch(
-                "dashboard.weather.search_places", side_effect=RuntimeError("down")
+            bridge = DashboardApi(app)
+            for method in (
+                "get_location",
+                "search_location",
+                "detect_location",
+                "save_location",
+                "clear_location",
             ):
-                failed = app.search_location("Moose Jaw")
-            self.assertEqual(failed["message"], "down")
-            with mock.patch(
-                "dashboard.weather.search_places", return_value=[MOOSE_JAW]
-            ):
-                found = app.search_location("Moose Jaw")
-            self.assertEqual(found["places"], [MOOSE_JAW])
-
-    def test_detected_location_is_saved(self):
-        with temp_config():
-            app = TunerDashboard()
-            place = dict(MOOSE_JAW, source="device")
-            with (
-                mock.patch(
-                    "dashboard.weather.detect_device_location", return_value=(place, "")
-                ),
-                mock.patch.object(app, "_refresh_weather_if_due"),
-            ):
-                result = app.detect_location()
+                self.assertFalse(hasattr(bridge, method), method)
+            self.assertNotIn("weather", app.get_snapshot())
+            self.assertNotIn("weather_enabled", app.get_global_settings()["settings"])
+            result = bridge.get_history()
             self.assertTrue(result["ok"])
-            self.assertEqual(config.load_config()["location"]["source"], "device")
-            with mock.patch(
-                "dashboard.weather.detect_device_location",
-                return_value=(None, "Windows blocked the location."),
-            ):
-                blocked = app.detect_location()
-            self.assertFalse(blocked["ok"])
-            self.assertEqual(blocked["notice"]["title"], "Device Location")
-
-    def test_weather_refresh_uses_the_saved_place_and_backfills(self):
-        with temp_config():
-            config.modify_config(
-                lambda saved: saved.update(location=MOOSE_JAW, weather_enabled=True)
+            self.assertFalse(
+                {"weather", "location", "outdoor", "heatmap", "combos"} & result.keys()
             )
-            history.record_samples([{"ts": 1_799_999_400, "ip": "10.0.0.8"}])
-            app = TunerDashboard()
-            current = {"outdoor_temp": 3.5, "weather_code": 71}
-            hours = [(1_799_998_200, {"outdoor_temp": 2.0})]
-            with (
-                mock.patch(
-                    "dashboard.weather.read_current_weather", return_value=current
-                ) as read_current,
-                mock.patch(
-                    "dashboard.weather.read_hourly_weather", return_value=hours
-                ) as read_hourly,
-                mock.patch("dashboard.weather.detect_device_location") as detect,
-            ):
-                app._refresh_weather_if_due(now=1_800_000_000)
-                app._refresh_weather_if_due(now=1_800_000_060)
-            read_current.assert_called_once_with(50.40005, -105.53445)
-            read_hourly.assert_called_once()
-            detect.assert_not_called()
-            self.assertEqual(history.load_samples()[0]["outdoor_temp"], 2.0)
-            snapshot = app.get_snapshot()
-            self.assertEqual(snapshot["weather"]["temp"], 3.5)
-            self.assertEqual(snapshot["weather"]["sky"], "snow")
-            self.assertEqual(snapshot["weather"]["place"], MOOSE_JAW["name"])
-
-    def test_no_saved_place_reads_nothing_and_never_asks_the_device(self):
-        with temp_config():
-            config.modify_config(lambda saved: saved.update(weather_enabled=True))
-            app = TunerDashboard()
-            with (
-                mock.patch("dashboard.weather.detect_device_location") as detect,
-                mock.patch("dashboard.weather.read_current_weather") as read,
-            ):
-                app._refresh_weather_if_due(now=1_800_000_000)
-                app._refresh_weather_if_due(now=1_800_000_000, force=True)
-            detect.assert_not_called()
-            read.assert_not_called()
-            self.assertIsNone(app.get_snapshot()["weather"])
-
-    def test_forgotten_location_stops_the_weather(self):
-        with temp_config():
-            config.modify_config(
-                lambda saved: saved.update(location=MOOSE_JAW, weather_enabled=True)
-            )
-            app = TunerDashboard()
-            app._weather_now = {"outdoor_temp": -30.0, "weather_code": 71}
-            result = DashboardApi(app).clear_location()
-            self.assertEqual(result, {"ok": True, "location": None})
-            self.assertNotIn("location", config.load_config())
-            self.assertIsNone(app.get_location()["location"])
-            self.assertIsNone(app.get_snapshot()["weather"])
-            with mock.patch("dashboard.weather.read_current_weather") as read:
-                app._refresh_weather_if_due(now=1_800_000_000, force=True)
-            read.assert_not_called()
 
 
 class SetupAndPoolTests(unittest.TestCase):
@@ -2217,7 +2127,6 @@ class SetupAndPoolTests(unittest.TestCase):
     def test_a_new_config_reads_nothing_from_the_internet(self):
         with temp_config():
             saved = config.load_config()
-            self.assertFalse(saved["weather_enabled"])
             for key in config.INTERNET_SWITCHES:
                 self.assertFalse(saved[key], key)
             app = TunerDashboard()
@@ -2227,14 +2136,10 @@ class SetupAndPoolTests(unittest.TestCase):
             with (
                 mock.patch("dashboard.requests.get") as get,
                 mock.patch("dashboard.socket.create_connection") as connect,
-                mock.patch("dashboard.weather.read_current_weather") as weather_read,
-                mock.patch("dashboard.weather.detect_device_location") as detect,
             ):
                 app._network_loop()
             get.assert_not_called()
             connect.assert_not_called()
-            weather_read.assert_not_called()
-            detect.assert_not_called()
             network = app.get_snapshot(0)["network"]
             self.assertFalse(network["difficulty_enabled"])
             self.assertEqual(network["pools"], [])
@@ -2286,13 +2191,6 @@ class SetupAndPoolTests(unittest.TestCase):
             self.assertFalse(saved["pool_check_enabled"])
             self.assertTrue(saved["firmware_check_enabled"])
 
-    def test_weather_stays_off_until_turned_on(self):
-        with temp_config():
-            app = TunerDashboard()
-            with mock.patch("dashboard.weather.read_current_weather") as read:
-                app._refresh_weather_if_due(now=1000.0, force=True)
-            read.assert_not_called()
-
     def test_setup_answers_pick_the_mode(self):
         self.assertEqual(dashboard.setup_mode("stock", "hashrate").key, "balanced")
         self.assertEqual(
@@ -2323,7 +2221,6 @@ class SetupAndPoolTests(unittest.TestCase):
                     "cooling": "upgraded",
                     "goal": "efficiency",
                     "supply_watts": "30",
-                    "weather": True,
                     "pool_check": True,
                 }
             )
@@ -2332,7 +2229,6 @@ class SetupAndPoolTests(unittest.TestCase):
             )
             saved = config.load_config()
             self.assertTrue(saved["setup_done"])
-            self.assertTrue(saved["weather_enabled"])
             # A box left clear keeps its read off.
             self.assertTrue(saved["pool_check_enabled"])
             self.assertFalse(saved["network_stats_enabled"])

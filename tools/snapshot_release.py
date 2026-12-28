@@ -39,14 +39,6 @@ def snapshot_config():
         setup_done=True,
         default_mode="balanced",
         supply_watts=30.0,
-        weather_enabled=True,
-        location={
-            "name": "Moose Jaw, Saskatchewan, Canada",
-            "latitude": 50.40005,
-            "longitude": -105.53445,
-            "timezone": "America/Regina",
-            "source": "search",
-        },
     )
     for key in config.INTERNET_SWITCHES:
         saved[key] = True
@@ -78,9 +70,8 @@ def write_history(path):
         "vrTemp": 61.0,
         "power": 17.5,
     }
-    weather = {"fetched_at": MOMENT, "outdoor_temp": -12.5, "weather_code": 71}
     sample = history.sample_from_info(
-        "192.168.1.31", "fleet", info, "hold", True, weather, MOMENT
+        "192.168.1.31", "fleet", info, "hold", True, MOMENT
     )
     history.record_samples([sample], path)
     history.record_event("192.168.1.31", "reset", MOMENT - 3600, path)

@@ -69,8 +69,8 @@ MODES = {
         auto_fan=True,
         ramp_headroom_c=8.0,
         summary=(
-            "Lowest J/TH. Voltage never goes over stock and is trimmed down; "
-            "chip errors cost a clock, not more voltage. AxeOS auto fan."
+            "Lowest J/TH. The preset caps voltage at stock. Chip errors lower "
+            "frequency rather than raising voltage. AxeOS auto fan."
         ),
     ),
 }

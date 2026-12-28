@@ -334,6 +334,16 @@ def _over_current(core_current, max_core_amps):
     return current is not None and cap is not None and current > cap
 
 
+def _raise_crosses_current(current, cap, voltage, target):
+    """Project the actual (clamped) voltage request at a fixed clock."""
+    return (
+        current is not None
+        and current > 0
+        and cap is not None
+        and current * target / voltage > cap
+    )
+
+
 def _miner_record(ip):
     for miner in load_config().get("miners", []):
         if miner.get("ip") == ip:
@@ -1803,13 +1813,9 @@ def decide_adjustment(
                 max_volt,
                 "restore voltage",
             )
-        # Core current grows about in proportion to voltage at a fixed clock.
-        raise_crosses_current = (
-            current_value is not None
-            and current_value > 0
-            and current_cap is not None
-            and current_value * (current_voltage + voltage_step) / current_voltage
-            > current_cap
+        stepped = min(max_volt, current_voltage + voltage_step)
+        raise_crosses_current = _raise_crosses_current(
+            current_value, current_cap, current_voltage, stepped
         )
         # Power is about P0 + k·f·V², so J/TH is about P0/f + k·V². A 5 MHz
         # drop only moves the small P0/f share; a 10 mV raise moves the V²
@@ -1837,7 +1843,6 @@ def decide_adjustment(
             )
         if vr_value is None and vr_temp_required:
             return current_frequency, current_voltage, "holding for telemetry"
-        stepped = min(max_volt, current_voltage + voltage_step)
         if stepped > current_voltage:
             return _guard_bounds(
                 current_frequency,
@@ -2275,11 +2280,11 @@ def ramp_headroom(board=GAMMA_601):
 
 
 def fast_start_enabled(runtime):
-    """True unless Global Settings turned the fast start off."""
-    value = (runtime or {}).get("fast_start", True)
+    """Only jump clocks when fast start was explicitly enabled."""
+    value = (runtime or {}).get("fast_start")
     if isinstance(value, str):
-        return value.strip().lower() not in ("0", "false", "no", "off", "")
-    return bool(value)
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return value == 1
 
 
 def continue_from_live_enabled(runtime):
@@ -2986,7 +2991,7 @@ def monitor_and_adjust(
         start_frequency = limits["min_freq"]
     if start_voltage is None:
         start_voltage = limits["min_volt"]
-    # Nothing learned in an earlier session carries over: weather, paste, and
+    # Nothing learned in an earlier session carries over: cooling, paste, and
     # voltage all change. A healthy miner continues from the clocks it is
     # running now; anything else starts from the start clocks.
     start_frequency = _clamp(start_frequency, limits["min_freq"], limits["max_freq"])
@@ -4135,6 +4140,9 @@ def monitor_and_adjust(
                         and actual_now is not None
                         and actual_now <= baseline_clock
                     )
+                    raised_voltage = min(
+                        limits["max_volt"], confirmed[1] + voltage_step
+                    )
                     can_raise_voltage = (
                         kind != "trim"
                         and mode.objective != EFFICIENCY
@@ -4143,7 +4151,13 @@ def monitor_and_adjust(
                         and not thermal_hold
                         and not safety_hold
                         and _usable_temp(vr_temp) is not None
-                        and confirmed[1] < limits["max_volt"]
+                        and confirmed[1] < raised_voltage
+                        and not _raise_crosses_current(
+                            core_current_amps(info, board),
+                            max_core_amps,
+                            confirmed[1],
+                            raised_voltage,
+                        )
                     )
                     retry_frequency = failed_frequency + frequency_step
                     pll_can_retry = (
@@ -4211,9 +4225,6 @@ def monitor_and_adjust(
                             break
                         continue
                     if can_raise_voltage:
-                        raised_voltage = min(
-                            limits["max_volt"], confirmed[1] + voltage_step
-                        )
                         if glitch_only:
                             miss = "had no 1-minute rate"
                         elif under_expected:

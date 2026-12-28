@@ -15,7 +15,7 @@
             <img class="logo" src="logo.png" alt="Groundhog Tuner">
           </h1>
         </div>
-        <span id="status-pill" class="pill idle" aria-live="polite">Idle</span>
+        <span id="status-pill" class="pill idle" aria-live="polite">Monitoring</span>
         <nav class="view-tabs" role="tablist" aria-label="Screens">
           <button type="button" role="tab" id="tab-miners" class="view-tab" data-view="miners" aria-selected="true" aria-controls="miners-view">Miners</button>
           <button type="button" role="tab" id="tab-history" class="view-tab" data-view="history" aria-selected="false" aria-controls="history-view">History</button>
@@ -87,36 +87,29 @@
 
       <section class="card log-card">
         <h2>Activity</h2>
-        <div id="log" class="log" aria-live="polite"></div>
+        <div id="log" class="log" role="log" aria-label="Activity" aria-live="polite" tabindex="0"></div>
       </section>
     </main>
 
     <main id="history-view" class="workspace history-view" role="tabpanel" aria-labelledby="tab-history" hidden>
-      <div class="history-bar">
-        <div class="filters">
-          <label class="filter">Miner
-            <select id="history-miner"><option value="">All miners</option></select>
-          </label>
-          <div id="history-period" class="segmented" role="radiogroup" aria-label="Period">
-            <button type="button" role="radio" data-period="24h">24 h</button>
-            <button type="button" role="radio" data-period="7d">7 days</button>
-            <button type="button" role="radio" data-period="30d">30 days</button>
-            <button type="button" role="radio" data-period="90d">90 days</button>
-            <button type="button" role="radio" data-period="all">All</button>
-            <button type="button" role="radio" data-period="reset" title="Since the last Reset to Baseline">Since reset</button>
-            <button type="button" role="radio" data-period="repaste" title="Since each miner's hardware change date">Since change</button>
-          </div>
-          <div id="history-metric" class="segmented" role="radiogroup" aria-label="Measure">
-            <button type="button" role="radio" data-metric="good_hashrate" title="Hashrate less the error share">Good hashrate</button>
-            <button type="button" role="radio" data-metric="efficiency" title="Watts per terahash. Lower is better">Efficiency</button>
-            <button type="button" role="radio" data-metric="frequency">Clock</button>
-          </div>
+      <div class="filters">
+        <label class="filter">Miner
+          <select id="history-miner"><option value="">All miners</option></select>
+        </label>
+        <div id="history-period" class="segmented" role="radiogroup" aria-label="Period">
+          <button type="button" role="radio" data-period="24h">24 h</button>
+          <button type="button" role="radio" data-period="7d">7 days</button>
+          <button type="button" role="radio" data-period="30d">30 days</button>
+          <button type="button" role="radio" data-period="90d">90 days</button>
+          <button type="button" role="radio" data-period="all">All</button>
+          <button type="button" role="radio" data-period="reset" title="Since the last Reset to Baseline">Since reset</button>
+          <button type="button" role="radio" data-period="repaste" title="Since each miner's hardware change date">Since change</button>
         </div>
-        <button type="button" id="history-location" class="location-chip" title="Change the weather location">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"></path><circle cx="12" cy="10" r="2.3"></circle></svg>
-          <span id="history-place">Set weather location</span>
-          <strong id="history-now" class="chip-now"></strong>
-        </button>
+        <div id="history-metric" class="segmented" role="radiogroup" aria-label="Measure">
+          <button type="button" role="radio" data-metric="good_hashrate" title="Hashrate less the error share">Good hashrate</button>
+          <button type="button" role="radio" data-metric="efficiency" title="Watts per terahash. Lower is better">Efficiency</button>
+          <button type="button" role="radio" data-metric="frequency">Clock</button>
+        </div>
       </div>
 
       <div id="history-body" class="history-body">
@@ -132,50 +125,8 @@
             <div id="trend-legend" class="legend"></div>
           </div>
           <div id="trend-chart" class="chart chart-tall"></div>
-          <div class="card-head card-head-sub">
-            <h3>Outdoor temperature</h3>
-          </div>
-          <div id="outdoor-chart" class="chart chart-short"></div>
         </section>
 
-        <div class="history-grid">
-          <section class="card chart-card">
-            <div class="card-head">
-              <div>
-                <h2>When it runs best</h2>
-                <p id="heat-sub" class="card-sub"></p>
-              </div>
-              <div id="heat-legend" class="heat-legend"></div>
-            </div>
-            <div id="heatmap" class="chart"></div>
-          </section>
-          <section class="card chart-card">
-            <div class="card-head">
-              <div>
-                <h2>Best combinations</h2>
-                <p id="combo-sub" class="card-sub"></p>
-              </div>
-            </div>
-            <div class="combo-scroll">
-              <table class="combo-table">
-                <thead>
-                  <tr>
-                    <th class="left">Outdoor</th>
-                    <th class="left">Time of day</th>
-                    <th class="left">Sky</th>
-                    <th id="combo-metric" class="left">Average</th>
-                    <th title="Average ASIC temperature">ASIC</th>
-                    <th title="Average clock and core voltage">Clock</th>
-                    <th title="Settled hours behind the average">Hours</th>
-                  </tr>
-                </thead>
-                <tbody id="combo-body"></tbody>
-              </table>
-              <p id="combo-empty" class="chart-empty" hidden></p>
-            </div>
-          </section>
-        </div>
-        <p id="history-attribution" class="attribution"></p>
       </div>
       <div id="chart-tip" class="chart-tip" role="status" hidden></div>
     </main>
@@ -187,7 +138,6 @@
     <footer class="statusbar">
       <span id="updated" class="updated">Updated --:--:--</span>
       <div class="network" id="network">
-        <button type="button" id="weather-chip" class="weather-chip" title="Outdoor weather. Click to change the location" hidden></button>
         <span class="network-diff" title="Difficulty a share must beat to find a block">
           Network <strong id="network-diff">--</strong>
         </span>
@@ -199,7 +149,6 @@
   <div id="settings-menu" class="menu" hidden>
     <button type="button" data-settings="tuner">AutoTuner Settings</button>
     <button type="button" data-settings="global">Global Settings</button>
-    <button type="button" data-settings="location">Weather Location</button>
     <div class="menu-separator" role="separator"></div>
     <button type="button" id="restart-all" data-settings="restart-all">Restart All Miners</button>
     <button type="button" id="reset" class="menu-danger" data-settings="reset">Reset All to Baseline</button>
@@ -208,7 +157,7 @@
   <div id="row-menu" class="menu" hidden>
     <button type="button" data-menu="edit">Edit Miner Settings</button>
     <button type="button" data-menu="restart">Restart Miner</button>
-    <button type="button" data-menu="reset-miner" class="menu-danger" title="Double-click a miner to do the same">Reset to Baseline</button>
+    <button type="button" data-menu="reset-miner" class="menu-danger" title="Restore stock clocks and use them as the starting point">Reset to Baseline</button>
     <button type="button" data-menu="remove" class="menu-danger">Remove Miner</button>
   </div>
 
@@ -266,13 +215,11 @@
       <fieldset>
         <legend>Power supply</legend>
         <label>Watts per miner <input id="setup-watts" inputmode="decimal" placeholder="Optional"></label>
-        <p class="hint">What your supply and wiring can give each miner. The tuner steps down above it. Blank uses each board's AxeOS max power (40 W on a Gamma).</p>
+        <p class="hint">What your supply and wiring can give each miner. The tuner steps down above it. Blank keeps the mode's preset (40 W on a Gamma 601 in Balanced or Efficiency, 47 W in Max hashrate).</p>
       </fieldset>
       <fieldset>
         <legend>Privacy</legend>
         <p class="hint"><strong>Your data stays on this computer.</strong> There is no account, no analytics, and no telemetry, and the author of this app collects nothing. Your settings and history are two files on this computer. Out of the box the app talks only to your miners. Each box below lets it reach one outside service. Leave them all clear to stay fully local.</p>
-        <label class="check"><input id="setup-weather" type="checkbox"> Outdoor weather in the history</label>
-        <p class="hint">The History screen can show when your miners run best against outdoor temperature, time of day, and sky. That needs your location: next you type a city, or on Windows let this computer find it. Open-Meteo gets that place every 15 minutes. Nothing about your miners is sent.</p>
         <label class="check"><input id="setup-network-stats" type="checkbox"> Network difficulty</label>
         <p class="hint">Bitcoin's current difficulty for the status bar and the block odds, from mempool.space every minute.</p>
         <label class="check"><input id="setup-pool-check" type="checkbox"> Pool status</label>
@@ -306,7 +253,7 @@
       </fieldset>
       <fieldset>
         <legend>Start</legend>
-        <p class="hint">Nothing learned is saved between runs. With continue on, a miner that is hashing inside its limits picks up from the clocks it is running now; otherwise it starts from its start clocks. Reset to Baseline puts a miner back on stock. With fast start, the tuner jumps frequency and voltage toward a point 6 °C under the heat caps, judging the heat from each jump, then fine-tunes in small steps.</p>
+        <p class="hint">Nothing learned is saved between runs. With continue on, a miner that is hashing inside its limits picks up from the clocks it is running now; otherwise it starts from its start clocks. Reset to Baseline puts a miner back on stock. Fast start is optional. It jumps frequency and voltage toward a point 6 °C under the heat caps in Max mode or 8 °C under with automatic fan control. Leave it off for small steps from the start.</p>
         <label class="check"><input id="continue_from_live" type="checkbox"> Continue from current clocks</label>
         <label class="check"><input id="fast_start" type="checkbox"> Fast start</label>
       </fieldset>
@@ -326,7 +273,6 @@
       <fieldset>
         <legend>Internet</legend>
         <p class="hint">No account, no analytics, no telemetry: the author of this app collects nothing. Each switch lets the app reach one outside service. With all of them off it talks only to your miners.</p>
-        <label class="check"><input id="weather_enabled" type="checkbox"> Outdoor weather from Open-Meteo every 15 minutes, for the place in Weather Location</label>
         <label class="check"><input id="network_stats_enabled" type="checkbox"> Network difficulty from mempool.space every minute</label>
         <label class="check"><input id="pool_check_enabled" type="checkbox"> Pool status: check every minute that each pool answers</label>
         <label class="check"><input id="firmware_check_enabled" type="checkbox"> AxeOS update notice from GitHub once a day</label>
@@ -351,7 +297,7 @@
           <label class="check"><input id="tune-enabled" type="checkbox"> Tune this miner</label>
           <label>Mode <select id="tune-mode"></select></label>
           <p id="tuner-mode-note" class="hint"></p>
-          <p id="tuner-board-note" class="hint" hidden>Nobody has verified this board with the tuner yet. Its limits stay inside the board's AxeOS presets, and the first Start asks you to confirm.</p>
+          <p id="tuner-board-note" class="hint" hidden>This board is experimental. Voltage stays within AxeOS presets, but frequency can reach about 1.5 times the top preset. The first Start asks you to confirm.</p>
           <h4>Frequency</h4>
           <p id="tuner-freq-hint" class="hint">Min is 350–1250 MHz. 350 is the lowest BM1370 preset in AxeOS.</p>
           <div class="trio">
@@ -360,7 +306,7 @@
             <label>Max <input id="tune-max_freq" inputmode="numeric"></label>
           </div>
           <h4>Voltage</h4>
-          <p class="hint"><span id="tuner-volt-hint">Voltage stays 1000–1500 mV. 1000 is the lowest BM1370 voltage preset.</span> At the frequency ceiling the tuner trims voltage down, then restores it if hashrate or errors get worse. Voltage is lowered again only after frequency is already at its minimum.</p>
+          <p class="hint"><span id="tuner-volt-hint">Voltage stays 1000–1500 mV. 1000 is the lowest BM1370 voltage preset.</span> The tuner can lower voltage to save power or reduce heat. If a trim hurts performance, it can restore the previous voltage.</p>
           <div class="trio">
             <label>Min <input id="tune-min_volt" inputmode="numeric"></label>
             <label>Start <input id="tune-start_volt" inputmode="numeric"></label>
@@ -383,34 +329,6 @@
         <span class="spacer"></span>
         <button type="button" class="quiet" data-close="tuner">Cancel</button>
         <button type="submit" id="tuner-submit" class="accent">Save</button>
-      </div>
-    </form>
-  </div>
-
-  <div id="location" class="modal" hidden>
-    <div class="backdrop" data-close="location"></div>
-    <form id="location-form" class="dialog dialog-wide">
-      <h2>Weather Location</h2>
-      <p class="hint">The History screen compares each miner with the weather outside, so it needs a place. Type a city, or on Windows let this computer find it. The place is saved only in this computer's settings file.</p>
-      <p class="hint">Where it goes: Open-Meteo gets the place every 15 minutes to read the weather, and gets what you type when you search. A place this computer finds is named once by OpenStreetMap. Nothing goes to the author of this app.</p>
-      <div class="location-current">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"></path><circle cx="12" cy="10" r="2.3"></circle></svg>
-        <div>
-          <strong id="location-name">Not set</strong>
-          <span id="location-detail" class="location-detail"></span>
-        </div>
-      </div>
-      <button type="button" id="location-detect" class="quiet location-detect">Use This Device's Location</button>
-      <div class="location-search">
-        <input id="location-query" data-autofocus autocomplete="off" spellcheck="false" placeholder="City or town">
-        <button type="submit" id="location-search" class="quiet">Search</button>
-      </div>
-      <div id="location-results" class="location-results" role="listbox" aria-label="Places" hidden></div>
-      <p id="location-error" class="form-error"></p>
-      <div class="dialog-actions">
-        <button type="button" id="location-clear" class="quiet" hidden>Forget Location</button>
-        <span class="spacer"></span>
-        <button type="button" class="accent" data-close="location">Done</button>
       </div>
     </form>
   </div>

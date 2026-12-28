@@ -2,7 +2,6 @@
 name: Board report
 about: Tell us how the tuner ran on your board, so an experimental board can be verified
 title: "Board report: <family> <board version>"
-labels: board-report
 ---
 
 **Board:** <!-- for example Supra 402 -->
@@ -19,17 +18,17 @@ labels: board-report
 - Did AxeOS ever trip (overheat mode, a power fault, or a regulator shutdown)?
 - Anything the tuner did that looked wrong:
 
-### Miner info
+### Miner readings
 
-Paste the reply from `http://<miner-ip>/api/system/info` while it was tuning. **Remove `ssid`, `macAddr`, `hostname`, `ipv4`, `ipv6`, `stratumUser`, and `fallbackStratumUser` first.**
+This issue is public. **Do not paste the full API reply or your config.** From `http://<miner-ip>/api/system/info`, copy only these readings if available:
 
-```json
-
-```
+- `boardVersion`, `ASICModel`, `version`:
+- `frequency`, `coreVoltage`, `coreVoltageActual`:
+- `temp`, `temp2`, `vrTemp`, `power`, `errorPercentage`:
 
 ### Log
 
-Paste the activity-log lines for this miner from the first few minutes, and from any trip or step-down.
+Include only relevant startup, trip or step-down lines. Remove names, IP and MAC addresses, Wi-Fi details, pool and wallet information, and any other identifiers before posting.
 
 ```text
 

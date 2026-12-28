@@ -127,6 +127,51 @@ def _sections(*rates):
     return {"hashrateMonitor": {"asics": [{"domains": list(rates)}]}}
 
 
+class VoltageRetryCurrentTests(unittest.TestCase):
+    RUNTIME = dict(
+        FAST_CONFIG,
+        continue_from_live=True,
+        monitor_interval=5,
+        refresh_interval=180,
+        vr_temp_tolerance=2,
+    )
+
+    @staticmethod
+    def reading(miner):
+        # The faster clock loses work. More voltage overheats the regulator.
+        rate = 1000 if miner.frequency <= 500 else 910
+        return dict(
+            hashRate=rate,
+            hashRate_1m=rate,
+            expectedHashrate=1000,
+            actualFrequency=miner.frequency,
+            vrTemp=86 if miner.voltage > 1100 else 83,
+            temp=48,
+        )
+
+    def test_voltage_retry_can_take_a_safe_partial_step_at_the_voltage_cap(self):
+        miner = FakeMiner(
+            frequency=500,
+            reading=lambda m: dict(
+                self.reading(m), current=28800 if m.frequency > 500 else 28500
+            ),
+        )
+        run_session(self, miner, runtime=self.RUNTIME, seconds=440, max_volt=1105)
+        self.assertIn((505, 1105), miner.writes)
+
+    def test_voltage_retry_cannot_cross_the_current_cap(self):
+        miner = FakeMiner(
+            frequency=500,
+            reading=lambda m: dict(
+                self.reading(m), current=28800 if m.frequency > 500 else 28500
+            ),
+        )
+        run_session(self, miner, runtime=self.RUNTIME, seconds=440)
+        self.assertIn((505, 1100), miner.writes)
+        self.assertNotIn((505, 1110), miner.writes)
+        self.assertEqual(miner.writes[-1], (500, 1100))
+
+
 class StalledSectionTests(unittest.TestCase):
     """A chip section that stops hashing while the others work."""
 

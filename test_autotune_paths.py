@@ -198,6 +198,8 @@ class MinerIoTests(unittest.TestCase):
         )
 
     def test_switches_saved_as_text(self):
+        self.assertFalse(autotune.fast_start_enabled({}))
+        self.assertFalse(autotune.fast_start_enabled({"fast_start": "unknown"}))
         self.assertFalse(autotune.fast_start_enabled({"fast_start": "off"}))
         self.assertTrue(autotune.fast_start_enabled({"fast_start": "yes"}))
         self.assertFalse(
