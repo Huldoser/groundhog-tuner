@@ -89,7 +89,7 @@ Applies to `autotune.py`, `boards.py`, `modes.py`, `tools/simulate.py`, and thei
 
 - Board hardware and hard ranges live in `boards.py`: the 601's are `VERIFIED_LIMITS["601"]`, and `HARD_*`, `STOCK_*`, and `TPS546_*` in `config.py` are aliases of that board.
 - Pure functions take board values as arguments that default to the 601's (`clamp_limits(limits, board)`, `ramp_target(..., board=)`, `asic_off_watts`, `vr_temp_required`, `hashrate_per_mhz`). A board without a regulator sensor passes `vr_temp_required=False`, so a missing `vrTemp` does not hold the climb; that branch keeps its own `DecisionTests` case.
-- Leave `GAMMA601_LIMITS` and the 601's `VERIFIED_LIMITS` unchanged unless the user asks. The user asked for the current values on 2026-12-27 (1250 MHz hard cap, 71°C ASIC / 100°C VR with a 3°C firmware trip margin, 1500 mV max and hard cap, 47 W supply guard, 2.5% error budget, 29 A core current). Those numbers match this cooling and this supply.
+- Leave `GAMMA601_LIMITS` and the 601's `VERIFIED_LIMITS` unchanged unless the user asks. The user asked for the current values on 2026-12-27 and the heat caps on 2026-12-28 (1250 MHz hard cap, 68°C ASIC / 95°C VR with a 3°C firmware trip margin, 1500 mV max and hard cap, 47 W supply guard, 2.5% error budget, 29 A core current). Those numbers match this cooling and this supply.
 - An update never changes a value the user saved: new defaults reach new miners only, and `_record_limits_version` just stamps `LIMITS_VERSION` on an older config. Do not add a load-time step that rewrites saved limits; tell the user to change them in AutoTuner Settings instead.
 - `HARD_MIN_FREQ` is 350 MHz, the lowest BM1370 preset in the GammaDuo list. `HARD_MIN_VOLT` stays 1000 mV, the lowest BM1370 voltage preset. Voltage can fall above the frequency floor during trimming, heat retreats and trip protection.
 
@@ -102,7 +102,7 @@ Applies to `autotune.py`, `boards.py`, `modes.py`, `tools/simulate.py`, and thei
 ### Pinned results
 
 - `tools/simulate.py` runs `monitor_and_adjust` against a simulated Gamma 601 on a fake clock. `test_simulation.py` checks that Max gets the most hashrate, Efficiency the lowest J/TH, and Balanced stays inside its caps. A change to the session that moves those results needs a reason.
-- `test_fleet.py` pins the owner's fleet (Gamma 601, Max hashrate) to `FLEET_DECISIONS_SHA256`, a fingerprint over a fixed grid of readings, updated for the 2026-12-27 Max preset. Other boards and modes must not move it. Update it only when the user asks to change how their fleet is tuned.
+- `test_fleet.py` pins the owner's fleet (Gamma 601, Max hashrate) to `FLEET_DECISIONS_SHA256`, a fingerprint over a fixed grid of readings, updated for the 2026-12-28 Max preset. Other boards and modes must not move it. Update it only when the user asks to change how their fleet is tuned.
 - `EveryBoardTests` in `test_modes.py` keeps every board's presets and decisions inside its limits.
 
 ## AxeOS client and network reads

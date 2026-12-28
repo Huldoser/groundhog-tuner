@@ -129,9 +129,9 @@ TPS546_OT_FAULT_C = _GAMMA_REGULATOR.ot_fault
 STOCK_FREQ, STOCK_VOLT = GAMMA_601.stock_clocks
 
 # Per-miner caps for a repasted, custom-cooled Gamma 601. Still editable per chip.
-# The tuner climbs while the ASIC is at or under 71°C and the regulator at or
-# under 100°C, and steps down above them. 71°C stays 1°C under the trip guard
-# and 4°C under the AxeOS cutoff; the regulator chip itself is rated far hotter.
+# The tuner steps down above 68°C on the ASIC or 95°C on the regulator. That
+# leaves 4°C and 7°C before the trip guard, and 7°C and 10°C before the AxeOS
+# cutoff; the regulator chip itself is rated far hotter.
 # After a heat retreat it waits until both are a tolerance band under their caps
 # before climbing again. max_watts (47 W) keeps six miners safely under a 300 W
 # 5 V supply while leaving room for 29 A at up to ~1.45 V. max_freq is the hard
@@ -143,9 +143,9 @@ GAMMA601_LIMITS = {
     "min_volt": HARD_MIN_VOLT,
     "max_volt": 1500,
     "start_volt": STOCK_VOLT,
-    "max_temp": 71,
+    "max_temp": 68,
     "max_watts": 47,
-    "max_vr_temp": 100,
+    "max_vr_temp": 95,
     "min_input_voltage": DEFAULT_MIN_INPUT_VOLTAGE,
     "max_error_percentage": 2.5,
     "max_droop_mv": DEFAULT_MAX_DROOP_MV,
@@ -622,7 +622,7 @@ def get_default_config():
         "voltage_step": 10,
         "frequency_step": 5,
         "monitor_interval": 5,
-        "default_target_temp": 71,
+        "default_target_temp": 68,
         "temp_tolerance": 2,
         "vr_temp_tolerance": 2,
         "refresh_interval": 180,

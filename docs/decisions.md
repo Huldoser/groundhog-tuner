@@ -59,7 +59,7 @@ Power is about P0 + k·f·V², so energy per hash is about P0/f + k·V². On a G
 
 | Cooling | Mode | Clocks | Good GH/s | J/TH | Peak ASIC |
 | --- | --- | --- | --- | --- | --- |
-| Stock | Max hashrate | 625 MHz / 1190 mV | 1265 | 19.3 | 70.5 °C |
+| Stock | Max hashrate | 590 MHz / 1170 mV | 1177 | 19.3 | 67.3 °C |
 | Stock | Balanced | 515 MHz / 1140 mV | 1047 | 18.8 | 64 °C |
 | Stock | Efficiency | 395 MHz / 1000 mV | 797 | 17.2 | 61 °C |
 | Custom | Max hashrate | 995 MHz / 1320 mV | 2027 | 21.3 | 63 °C |
@@ -137,8 +137,8 @@ What these mean for the tuner:
 
 | # | Decision | This fleet | Why | For others |
 | --- | --- | --- | --- | --- |
-| 14 | ASIC cap | 71 °C (raised from 70 °C on 2026-12-27) | Repasted. 1 °C under the trip guard and 4 °C under AxeOS's 75 °C cutoff | **Mode**: Max 70 (71 on 601), Balanced 65, Efficiency 65 (done) |
-| 15 | Regulator cap | 100 °C (raised from 95 °C on 2026-12-27) | Repasted; 2 °C under the trip guard and far under the TPS546's 145 °C fault | **Mode**: Max 95 (100 on 601), others 85. Skipped on boards with no regulator sensor (done) |
+| 14 | ASIC cap | 68 °C (lowered from 71 °C on 2026-12-28) | 4 °C under the trip guard and 7 °C under AxeOS's 75 °C cutoff. At 71 °C the 1 °C gap let the trip guard fire | **Mode**: Max 68, Balanced 65, Efficiency 65 (done) |
+| 15 | Regulator cap | 95 °C (lowered from 100 °C on 2026-12-28) | 7 °C under the trip guard, 10 °C under AxeOS's 105 °C cutoff and far under the TPS546's 145 °C fault | **Mode**: Max 95, others 85. Skipped on boards with no regulator sensor (done) |
 | 16 | Firmware trip and margin | 75 °C ASIC / 105 °C regulator, 3 °C margin (tightened from 4 °C on 2026-12-27), so caps stay at or under 72 / 102 | AxeOS cuts power, then restarts 100 MHz and 100 mV lower, with no floor | **Keep:** the same thresholds on every board in v2.15.3 |
 | 17 | Trip guard | Request at least four frequency steps and one voltage step down, subject to floors (default 20 MHz / 10 mV); settle for 30 s | Get ahead of the firmware's own cut | **Keep** |
 | 18 | Hysteresis | 2 °C on the ASIC and the regulator (tightened from 3 °C on 2026-12-27) | Stops flapping while staying closer to the thermal cap | **Keep** |

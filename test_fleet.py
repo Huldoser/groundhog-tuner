@@ -2,8 +2,8 @@
 
 Support for other boards, modes, and systems must not change how these
 miners are tuned. FLEET_DECISIONS_SHA256 is the fingerprint of the tuner's
-answers over a fixed grid of Gamma 601 readings, updated on 2026-12-27 when
-the owner raised the 601's Max hashrate caps (1250 MHz, 71°C / 100°C with a
+answers over a fixed grid of Gamma 601 readings, updated on 2026-12-28 when
+the owner lowered the 601's Max hashrate heat caps to 68°C / 95°C (1250 MHz,
 3°C firmware trip margin, 47 W supply guard, 2.5% error budget). A change
 that moves it changes the fleet's tuning; update the fingerprint only when
 that is the point.
@@ -22,7 +22,7 @@ import autotune
 import config
 
 FLEET_DECISIONS_SHA256 = (
-    "a16178194e1fab3d0d2465a769cee901979c6ee14b80582eb4a8584c69f30a3f"
+    "4f13d4afca5ac0861fc8dcd2e4e284c50eaad98077d7d101ed05855866045dea"
 )
 
 
