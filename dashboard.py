@@ -11,7 +11,6 @@ import platform
 import re
 import socket
 import sqlite3
-import sys
 import threading
 import time
 from collections import deque
@@ -21,10 +20,8 @@ import requests
 
 import history
 import modes
-import weather
 from autotune import (
     HASHRATE_1M_SETTLE_SECONDS,
-    RAMP_HEADROOM_C,
     STARTUP_STAGGER_SECONDS,
     TRIP_GUARD_FREQUENCY_STEPS,
     TRIP_SAFE_MAX_TEMP,
@@ -57,6 +54,8 @@ from boards import (
     board_for_info,
     board_for_record,
     board_list_note,
+    firmware_check,
+    firmware_version,
 )
 from config import (
     CONFIG_CORRUPT_MESSAGE,
@@ -113,7 +112,7 @@ LIMIT_FIELDS = (
     ("max_core_amps", "Core current (A)"),
 )
 # Limits added after miners were already saved. A miner without one shows its
-# board's default instead of a blank, which Save would read as "turn this miner off".
+# board's default instead of a blank that would prevent saving.
 NEW_LIMIT_FIELDS = ("max_core_amps",)
 ALL_AUTOTUNE_FIELDS = tuple(
     field for field, _label in (*FREQ_FIELDS, *VOLT_FIELDS, *LIMIT_FIELDS)
@@ -197,9 +196,9 @@ def setup_mode(cooling, goal, acknowledged=False):
 
 EXPERIMENTAL_PROMPT = (
     "Nobody has verified {boards} with this tuner yet.\n\n"
-    "{names} will tune inside their boards' AxeOS presets, with no voltage above "
-    "the top preset. Check their limits in AutoTuner Settings and watch the "
-    "first session.\n\n"
+    "For {names}, voltage is limited to the highest AxeOS preset. Frequency can "
+    "reach 1.5 times the highest frequency preset, rounded to 5 MHz. Check the "
+    "limits in AutoTuner Settings and watch the first session.\n\n"
     "Start anyway? You are asked once per miner."
 )
 
@@ -274,7 +273,7 @@ def parse_autotuner_value(field, raw, board=GAMMA_601):
 def limit_order_error(fields, label):
     """Error text when min, start, and max are out of order. Empty when they are fine.
 
-    A blank cell turns that miner off, so a missing number is not an order error.
+    Disabled miners can have blanks. Enabled miners are checked on save.
     """
 
     def number(key):
@@ -351,7 +350,8 @@ def hardware_limits(board=GAMMA_601, mode=None):
     sections = [
         {
             "title": "AxeOS firmware",
-            "intro": "Built into AxeOS v2.15.3. The tuner cannot change these; it stays under them.",
+            "intro": "Built into AxeOS v2.15.3. The tuner reacts to readings; "
+            "it cannot prevent every trip. Regulator cutoffs require a sensor.",
             "rows": [
                 [
                     "ASIC overheat cutoff",
@@ -451,8 +451,9 @@ def hardware_limits(board=GAMMA_601, mode=None):
         [
             "ASIC cap",
             f"up to {TRIP_SAFE_MAX_TEMP:g} °C",
-            f"{FIRMWARE_TRIP_MARGIN_C:g} °C under the AxeOS cutoff. At it, the "
-            f"tuner sheds {TRIP_GUARD_FREQUENCY_STEPS * 5} MHz and 10 mV at once.",
+            f"{FIRMWARE_TRIP_MARGIN_C:g} °C under the AxeOS cutoff. The trip guard "
+            f"requests at least {TRIP_GUARD_FREQUENCY_STEPS} frequency steps and "
+            "one voltage step down, subject to the minimums.",
         ],
         [
             "Regulator cap",
@@ -506,8 +507,8 @@ def hardware_limits(board=GAMMA_601, mode=None):
         ["Error budget", f"{defaults['max_error_percentage']:g}%", ""],
         [
             "Fast start headroom",
-            f"{RAMP_HEADROOM_C:g} °C",
-            "Jumps aim this far under both temperature caps.",
+            f"{new_mode.ramp_headroom_c:g} °C",
+            "Jumps aim this far below the temperature caps in use.",
         ],
     ]
     intro = f"{new_mode.name} mode. Per miner in AutoTuner Settings."
@@ -515,8 +516,9 @@ def hardware_limits(board=GAMMA_601, mode=None):
         intro = "Per miner in AutoTuner Settings."
     if not board.verified:
         intro += (
-            " Nobody has verified this board with the tuner yet, so it stays "
-            "inside its AxeOS presets."
+            " Nobody has verified this board with the tuner yet."
+            " Voltage stops at the highest AxeOS preset."
+            " Frequency can reach about 1.5 times the highest frequency preset."
         )
     sections.append(
         {"title": "Defaults for a new miner", "intro": intro, "rows": default_rows}
@@ -539,16 +541,17 @@ def hardware_limits(board=GAMMA_601, mode=None):
                 "intro": "Where heat collects outside the board.",
                 "rows": [
                     [
-                        "Board at full push",
+                        "Estimated board power at hard limits",
                         f"about {full_push_watts:.0f} W",
                         f"{hard.max_core_amps:g} A at {hard.max_volt} mV, plus the board. "
-                        f"About {full_push_watts / family.nominal_voltage:.0f} A through "
-                        f"the {family.nominal_voltage} V plug.",
+                        f"About {full_push_watts / family.nominal_voltage:.0f} A at "
+                        f"{family.nominal_voltage} V before losses. Actual draw can be higher.",
                     ],
                     [
                         "5.5 × 2.1 mm barrel plug",
-                        "often rated 5 A",
-                        "The hottest point at full push. Too hot to hold means lower that miner's Watts.",
+                        "check its rating",
+                        "Do not exceed the plug or socket rating. If either overheats, "
+                        "switch off the supply before inspecting the connection.",
                     ],
                     [
                         "Wire",
@@ -703,6 +706,8 @@ def format_difficulty(value):
 
 def difficulty_title(value):
     """Full difficulty for the cell tooltip. Empty when the value is not numeric."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,32}", value.strip()):
+        return str(int(value))
     number = _plain_number(value)
     if number is None:
         return ""
@@ -1044,6 +1049,9 @@ def format_block_odds(odds):
         lines.append(f"{name.capitalize()} {_one_in(odds[name])}")
     lines[-1] += f" ({odds['year'] * 100:.3f}%)"
     lines.append(f"Average wait about {_wait_text(odds['mean_seconds'])}")
+    lines.append(
+        "Assumes constant hashrate and difficulty. Past best shares don't change these odds."
+    )
     return _one_in(odds["year"]), "\n".join(lines)
 
 
@@ -1434,8 +1442,6 @@ class TunerDashboard:
         self._fullscreen = False
         self._background_started = False
         self._history = history.HistoryRecorder()
-        self._weather_now = None
-        self._weather_checked = 0.0
         # (host, port) pools each miner reported last, for the network panel.
         self._pool_targets = {}
 
@@ -1452,8 +1458,8 @@ class TunerDashboard:
         page = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "web", "index.html"
         )
-        # An absolute file path loads in the window directly. A relative path would
-        # make pywebview start its own local server, which this app does not use.
+        # Resolve the bundled page independently of the launch directory.
+        # pywebview 6.2.1 serves filesystem paths over loopback.
         window = webview.create_window(
             APP_NAME,
             url=page,
@@ -1590,7 +1596,6 @@ class TunerDashboard:
                     "miner_baseline": MINER_BASELINE_PROMPT,
                 },
                 "network": self._network_locked(),
-                "weather": self._weather_payload_locked(),
                 "fleet": {
                     "online": summary["online"],
                     "offline": summary["offline"],
@@ -1677,97 +1682,20 @@ class TunerDashboard:
                         self._firmware_checked = None
             except Exception:
                 pass
-            try:
-                self._refresh_weather_if_due()
-            except Exception:
-                pass
             if self._closed.wait(NETWORK_REFRESH_SECONDS):
                 return
-
-    def _weather_payload_locked(self):
-        """Outdoor conditions for the status bar and the History screen."""
-        current = self._weather_now
-        if not current:
-            return None
-        return {
-            "temp": current.get("outdoor_temp"),
-            "apparent": current.get("apparent_temp"),
-            "humidity": current.get("humidity"),
-            "wind": current.get("wind_speed"),
-            "sky": weather.sky_group(current.get("weather_code")),
-            "label": weather.sky_label(current.get("weather_code")),
-            "is_day": current.get("is_day"),
-            "place": current.get("place") or "",
-            "fetched_at": current.get("fetched_at"),
-        }
-
-    def _store_location(self, place):
-        def mutate(config):
-            config["location"] = place
-
-        return modify_config(mutate) not in (None, False)
-
-    def _refresh_weather_if_due(self, now=None, force=False):
-        """Read outdoor weather every 15 minutes and fill gaps in the history."""
-        now = time.time() if now is None else now
-        with self._lock:
-            if (
-                not force
-                and now - self._weather_checked < weather.WEATHER_REFRESH_SECONDS
-            ):
-                return
-            self._weather_checked = now
-        settings = load_config()
-        if not settings.get("weather_enabled", True):
-            return
-        # The place is only ever one the user picked or asked this device for.
-        place = weather.normalize_location(settings.get("location"))
-        if place is None:
-            return
-        current = weather.read_current_weather(place["latitude"], place["longitude"])
-        if current is None:
-            # Try again in two minutes instead of a full refresh.
-            with self._lock:
-                self._weather_checked = now - weather.WEATHER_REFRESH_SECONDS + 120
-            return
-        current["fetched_at"] = now
-        current["place"] = place["name"]
-        with self._lock:
-            self._weather_now = current
-        self._backfill_weather(place, now)
-
-    def _backfill_weather(self, place, now):
-        """Give saved samples with no outdoor reading the hourly weather for their time."""
-        since = now - weather.MAX_PAST_DAYS * 86400
-        try:
-            oldest = history.oldest_missing_weather(since)
-        except sqlite3.Error:
-            return
-        if oldest is None:
-            return
-        days = int((now - oldest) // 86400) + 1
-        hours = weather.read_hourly_weather(place["latitude"], place["longitude"], days)
-        try:
-            filled = history.fill_missing_weather(hours)
-        except sqlite3.Error:
-            return
-        if filled:
-            self.log_message(
-                f"Added outdoor weather to {filled} history sample(s).", "info"
-            )
 
     def _record_history(self, results):
         """Hand this round of readings to the ten-minute history."""
         with self._lock:
             names = {row["ip"]: row.get("name") or row["ip"] for row in self._rows}
-            current = dict(self._weather_now) if self._weather_now else None
         readings = [
             (ip, names.get(ip, ip), info, get_miner_status(ip).get("phase") or "")
             for ip, info in results
             if ip in names
         ]
         try:
-            self._history.observe(readings, current)
+            self._history.observe(readings)
         except sqlite3.Error as exc:
             self.log_message(f"History sample was not saved: {exc}", "warning")
 
@@ -2150,7 +2078,6 @@ class TunerDashboard:
                     "Enter the watts per miner as a number, or leave it blank."
                 )
         mode = setup_mode(cooling, goal, _as_bool(answers.get("acknowledged")))
-        weather_on = _as_bool(answers.get("weather"))
         # Each internet read stays off unless its box was ticked.
         switches = {
             key: _as_bool(answers.get(key.removesuffix("_enabled")))
@@ -2160,7 +2087,6 @@ class TunerDashboard:
         def mutate(config):
             config["default_mode"] = mode.key
             config["setup_done"] = True
-            config["weather_enabled"] = weather_on
             config.update(switches)
             config["supply_watts"] = supply
 
@@ -2169,70 +2095,7 @@ class TunerDashboard:
         self.log_message(
             f"Setup saved. New miners start in {mode.name} mode.", "success"
         )
-        if weather_on:
-            with self._lock:
-                self._weather_checked = 0.0
-            self._wake.set()
         return {"ok": True, "mode": mode.key, "mode_name": mode.name}
-
-    def get_location(self):
-        """The saved weather location and the latest outdoor reading."""
-        with self._lock:
-            current = self._weather_payload_locked()
-        return {
-            "ok": True,
-            "location": weather.normalize_location(load_config().get("location")),
-            "weather": current,
-            "device_supported": sys.platform == "win32",
-        }
-
-    def search_location(self, query):
-        """Places matching a typed city name."""
-        text = str(query or "").strip()
-        try:
-            places = weather.search_places(text)
-        except (ValueError, RuntimeError) as exc:
-            return _fail(str(exc), "Weather Location", "warning")
-        if not places:
-            return _fail(
-                f"No place called {text} was found. Try the nearest city.",
-                "Weather Location",
-                "warning",
-            )
-        return {"ok": True, "places": places}
-
-    def detect_location(self):
-        """Save this computer's position from Windows location services."""
-        place, error = weather.detect_device_location()
-        if place is None:
-            return _fail(error, "Device Location", "warning")
-        return self.save_location(place)
-
-    def save_location(self, place):
-        """Save the place the outdoor weather is read for, then read it now."""
-        place = weather.normalize_location(place)
-        if place is None:
-            return _fail("Pick a place from the list.", "Weather Location", "warning")
-        if not self._store_location(place):
-            return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
-        self.log_message(f"Weather location set to {place['name']}.", "success")
-        threading.Thread(
-            target=self._refresh_weather_if_due, kwargs={"force": True}, daemon=True
-        ).start()
-        return {"ok": True, "location": place}
-
-    def clear_location(self):
-        """Forget the saved place. Weather is not read again until a new one is set."""
-
-        def mutate(config):
-            config.pop("location", None)
-
-        if modify_config(mutate) is False:
-            return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
-        with self._lock:
-            self._weather_now = None
-        self.log_message("Weather location removed.", "info")
-        return {"ok": True, "location": None}
 
     def get_hardware_limits(self):
         """Chip, regulator, firmware, and tuner limits for the Limits screen.
@@ -2289,19 +2152,13 @@ class TunerDashboard:
             resets = history.last_events("reset")
         except sqlite3.Error as exc:
             return _fail(f"The history could not be read: {exc}", "History")
-        with self._lock:
-            current = self._weather_payload_locked()
         return {
             "ok": True,
             "filters": {"ip": ip, "metric": metric, "period": period},
             "miners": miners,
-            "location": weather.normalize_location(load_config().get("location")),
-            "weather": current,
-            "attribution": weather.ATTRIBUTION,
             "resets": resets,
             "repastes": repastes,
             "sample_minutes": history.SAMPLE_SECONDS // 60,
-            "band_c": history.TEMP_BAND_C,
             **summary,
         }
 
@@ -2597,7 +2454,6 @@ class TunerDashboard:
         settings["fast_start"] = fast_start_enabled(config)
         settings["continue_from_live"] = continue_from_live_enabled(config)
         settings["default_mode"] = new_miner_mode(None, config).key
-        settings["weather_enabled"] = bool(config.get("weather_enabled", True))
         for key in INTERNET_SWITCHES:
             settings[key] = internet_switch_on(config, key)
         settings["modes"] = [
@@ -2617,16 +2473,18 @@ class TunerDashboard:
             return _fail("Please enter valid integer values.")
         try:
             new_settings = {key: int(settings[key]) for key in GLOBAL_INT_FIELDS}
-            # A page that does not know the switch leaves it on.
-            new_settings["fast_start"] = _as_bool(settings.get("fast_start", True))
-            new_settings["continue_from_live"] = _as_bool(
-                settings.get("continue_from_live", True)
-            )
+            # Older pages may omit switches. Preserve the user's saved choices.
+            if "fast_start" in settings:
+                new_settings["fast_start"] = fast_start_enabled(settings)
+            if "continue_from_live" in settings:
+                new_settings["continue_from_live"] = _as_bool(
+                    settings["continue_from_live"]
+                )
             # A page that does not know the field leaves the saved mode alone.
             chosen = modes.mode_named(settings.get("default_mode"))
             if chosen is not None:
                 new_settings["default_mode"] = chosen.key
-            for key in ("weather_enabled", *INTERNET_SWITCHES):
+            for key in INTERNET_SWITCHES:
                 if key in settings:
                     new_settings[key] = _as_bool(settings[key])
             new_settings["flatline_detection_enabled"] = _as_bool(
@@ -2653,7 +2511,7 @@ class TunerDashboard:
         return {"ok": True}
 
     def get_autotuner_settings(self):
-        """Per-miner limits. A blank cell stays blank so Save can turn that miner off."""
+        """Per-miner limits, including blanks for unused sensors."""
         miners = get_miners()
         if not miners:
             return _fail(
@@ -2719,7 +2577,7 @@ class TunerDashboard:
         }
 
     def save_autotuner_settings(self, rows):
-        """Save every miner's limits. A blank cell turns that miner off."""
+        """Validate all rows before saving. Only the checkbox disables a miner."""
         if not isinstance(rows, list):
             return _fail("Enter a number for each limit.")
         boards = {miner.get("ip"): board_for_record(miner) for miner in get_miners()}
@@ -2738,6 +2596,8 @@ class TunerDashboard:
                     fields[field] = parse_autotuner_value(
                         field, incoming.get(field, ""), board
                     )
+                    if fields[field] == "" and _as_bool(row.get("enabled")):
+                        raise ValueError("Enabled miner needs all available limits")
                 except (TypeError, ValueError):
                     return _fail(
                         f"Enter a number for {field.replace('_', ' ')} on {row.get('ip')}."
@@ -2768,10 +2628,7 @@ class TunerDashboard:
                     ):
                         mode_changed.add(miner["ip"])
                     miner["mode"] = chosen.key
-                if any(miner[field] == "" for field in required_fields(miner)):
-                    miner["enabled"] = False
-                else:
-                    miner["enabled"] = _as_bool(row.get("enabled"))
+                miner["enabled"] = _as_bool(row.get("enabled"))
                 if not miner["enabled"]:
                     stopped.append(miner["ip"])
                 else:
@@ -3002,7 +2859,7 @@ class TunerDashboard:
         self._overheat_clear_failed.discard(ip)
 
     def _clear_cooled_overheat(self, results):
-        """PATCH overheat_mode 0 when a cool sample still carries the flag.
+        """Only an active session may clear its miner's cooled overheat flag.
 
         A failed write is logged once. Later polls retry quietly until the
         miner reports the flag clear.
@@ -3027,7 +2884,25 @@ class TunerDashboard:
             ):
                 continue
             with self._lock:
-                if not any(row["ip"] == ip for row in self._rows):
+                event = self._miner_stops.get(ip)
+                if (
+                    not self.running
+                    or self._stop_in_progress
+                    or self._closed.is_set()
+                    or event is None
+                    or event.is_set()
+                    or not any(
+                        getattr(worker, "miner_ip", None) == ip and worker.is_alive()
+                        for worker in self.threads
+                    )
+                    or not any(row["ip"] == ip for row in self._rows)
+                    or stored.get("enabled") is not True
+                    or board_for_info(miner_data) is not board_for_record(stored)
+                    or firmware_version(miner_data) is None
+                    or firmware_check(miner_data)[0]
+                    or _power_fault_set(miner_data.get("power_fault"))
+                    or _overheat_mode_set(miner_data.get("miningPaused"))
+                ):
                     continue
                 quiet = ip in self._overheat_clear_failed
             ok, error = patch_system(ip, {"overheat_mode": 0})
@@ -3265,7 +3140,7 @@ class TunerDashboard:
         elif self.running:
             status, label = "running", "Running"
         else:
-            status, label = "idle", "Idle"
+            status, label = "idle", "Monitoring"
         reset_locked = (
             self._baseline_reset_running
             or self._restart_all_running
@@ -3375,21 +3250,6 @@ class DashboardApi:
 
     def complete_setup(self, answers):
         return self._dashboard.complete_setup(answers)
-
-    def get_location(self):
-        return self._dashboard.get_location()
-
-    def search_location(self, query):
-        return self._dashboard.search_location(query)
-
-    def detect_location(self):
-        return self._dashboard.detect_location()
-
-    def save_location(self, place):
-        return self._dashboard.save_location(place)
-
-    def clear_location(self):
-        return self._dashboard.clear_location()
 
     def start_scan(self, start_ip, end_ip):
         return self._dashboard.start_scan(start_ip, end_ip)

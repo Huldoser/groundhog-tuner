@@ -4,46 +4,43 @@
   <img src="web/logo.png" alt="Groundhog Tuner" width="360">
 </p>
 
-A desktop app that tunes Bitaxe miners running official AxeOS. It watches each miner's AxeOS API and moves frequency and voltage toward the goal you pick (the most hashrate, a balance, or the lowest J/TH) without crossing that board's limits. It runs on Windows, macOS, and Linux as a local window. The page is a file inside that window; nothing listens on the network.
+Groundhog Tuner is a desktop app for Bitaxe miners running official AxeOS. It adjusts frequency and voltage for more hashrate, better energy efficiency, or a balance of the two. It runs on Windows, macOS, and Linux.
 
-**Everything stays on your computer.** There is no account, no analytics, and no telemetry, and the author collects no data of any kind. A new install talks only to your miners until you switch on an internet feature yourself. See [Privacy](#privacy).
+**No account, analytics, or telemetry.** Settings and history stay on your computer. Internet features are optional and off on a fresh install. See [Privacy](#privacy).
+
+**Before you start:** check each miner's limits against your cooling, power supply, connectors, and wiring. The tuner reacts to readings, not every component has a sensor, and a limit can be exceeded between checks. Read the [safety notes](#disclaimer) before tuning.
 
 It started as one owner's tuner for six repasted, custom-cooled Gamma 601s on an oversized 5 V supply. That upgraded setup is the only hardware it has run on so far. A stock Gamma 601, and every other board, has not been tested yet; [Support the project](#support-the-project) says how to help with that. [docs/decisions.md](docs/decisions.md) lists every choice made for the author's fleet and what other boards get instead, and [docs/roadmap.md](docs/roadmap.md) lists what comes next.
 
 Until October 2026 it was called Groundhog Gamma Tuner. It was renamed when it grew past the Gamma.
 
-![Dashboard while the tuner is running](docs/dashboard.png)
+![Dashboard with example miners](docs/dashboard.png)
+
+*Both screenshots use [example data](docs/readme-mock.json), not measured performance.*
 
 ## Privacy
 
-Your data stays on your computer. The app has no account, no sign-up, no analytics, no telemetry, and no crash reports. The author never receives anything from it, not even a count of who runs it.
+The app sends no analytics, crash reports, settings, or miner data to the author.
 
-- **What it keeps:** two files on your computer. `config.json` holds the settings and the miner list, and `history.db` holds the history. Delete them and nothing is left.
-- **Your miners:** the app reads and writes each miner's AxeOS API on your local network. That traffic stays on your network.
-- **The window:** the page is a file inside the app. It loads nothing from the internet, and the app opens no port.
+- **Local files:** `config.json` holds settings, miner addresses and tuning limits. `history.db` holds readings and events. Updates can also leave `config.backup-v<N>.json` files. Keep all of them private. To remove the stored data, quit the app and remove those files, including the backups.
+- **Your miners:** scans and AxeOS commands use unencrypted HTTP. Use only trusted local addresses and scan ranges.
+- **The window:** the dashboard uses bundled files. With pywebview 6.2.1, the window loads them through a temporary HTTP listener on `127.0.0.1` (this computer only), not a dashboard accessible from other devices.
 
-A new install talks only to your miners. Each feature below reaches one outside service, and only after you switch it on, at first start or in **Global Settings > Internet**:
+These background checks are off on a fresh install. Choose them at first start or in **Global Settings > Internet**:
 
 | Feature | Service | What it sends | How often |
 | --- | --- | --- | --- |
-| Outdoor weather | [Open-Meteo](https://open-meteo.com/) | The place you picked | Every 15 minutes |
-| Network difficulty | [mempool.space](https://mempool.space/) | Only the request | Every minute |
-| Pool status | The pools your miners use | A connection that closes at once, like a miner opening one | Every minute |
-| AxeOS update notice | GitHub | Only the request | Once a day |
+| Network difficulty | [mempool.space](https://mempool.space/) | Difficulty request | Every minute |
+| Pool status | Primary and fallback pools reported by miners | A brief TCP connection, no login | Every minute |
+| AxeOS update notice | GitHub | Request for ESP-Miner releases | At startup and daily while enabled |
 
-Like any internet request, each one shows that service your public IP address.
+Each service can see your public IP address.
 
-The weather location is only ever one you set yourself:
-
-- **Search:** what you type goes to Open-Meteo's place search.
-- **Use This Device's Location** (Windows): Windows location services find the computer. The app rounds the position to about 1 km before it saves or sends it, then asks [Nominatim](https://nominatim.org/) (OpenStreetMap) once for the place name.
-- **Forget Location** in the same dialog removes it.
-
-Updating from an older version keeps these features on, as they were. Turn any of them off in **Global Settings > Internet**.
+**Upgrading?** Configs that predate the internet switches keep the old background checks enabled. Existing choices are preserved. Check **Global Settings > Internet** after upgrading, especially if you copied an old example config.
 
 ## Supported boards
 
-Every board in the official AxeOS v2.15.3 board list. The app reads the board version and ASIC from the miner and refuses anything else, including firmware forks.
+The tuner recognizes 25 board versions from the official AxeOS v2.15.3 list. It checks the reported board version and ASIC model. Unknown boards and mismatched models are refused. **Forks are unsupported**; these checks cannot distinguish firmware that reports the same identifiers.
 
 | Family | Board versions | ASIC | Input | Status |
 | --- | --- | --- | --- | --- |
@@ -61,12 +58,12 @@ Every board in the official AxeOS v2.15.3 board list. The app reads the board ve
 
 **Verified** means it has run on the author's upgraded Gamma 601s: repasted, custom cooling, and a supply with room to spare. A 601 with its stock cooler has not run this tuner yet.
 
-**Experimental** means nobody has run that board with this tuner yet:
+**Experimental** means the project has no verified run on that board:
 
-- Its voltage stops at the ASIC's top AxeOS preset (1250 mV on a BM1370), and its frequency at 1.5 × the top frequency preset.
+- Voltage is capped at the ASIC's highest AxeOS preset (1250 mV on a BM1370). **Frequency can exceed the highest preset**, even in Balanced and Efficiency. The hard ceiling is 1.5 × the highest frequency preset, rounded to the nearest 5 MHz.
 - The first Start asks you to confirm, once per miner.
 - Boards without a regulator sensor (Max, Ultra 0.11–205, Supra 400/401) are judged on the ASIC alone, and their core-current limit is off. Their `current` reading is input current.
-- If you run one, please [report how it went](../../issues/new?template=board-report.md) so it can be marked verified. You can also [send one](#send-a-board) to be tested.
+- If you run one, please [report how it went](https://github.com/Huldoser/groundhog-tuner/issues/new?template=board-report.md) so it can be marked verified. You can also [send one](#send-a-board) to be tested.
 
 **Firmware:** official AxeOS v2.11.0 or newer. Older firmware uses a different fan setting and is refused. Versions newer than v2.15.x tune with a warning in the log.
 
@@ -76,13 +73,15 @@ Each miner has a mode. You pick one for new miners on first start (or in **Globa
 
 | Mode | Goal | Fan | Voltage ceiling | Default caps |
 | --- | --- | --- | --- | --- |
-| **Max hashrate** | Most hashrate | Manual 100% | The board's hard cap (1500 mV on a Gamma 601) | 70 °C ASIC, 95 °C regulator |
+| **Max hashrate** | Most hashrate | Manual 100% | The board's hard cap (1500 mV on a Gamma 601) | 71 °C ASIC / 100 °C regulator on a Gamma 601; 70 °C / 95 °C otherwise |
 | **Balanced** | More hashrate inside stock-cooler temperatures | AxeOS auto | The top AxeOS preset | 65 °C ASIC, 85 °C regulator, regulator warning current |
 | **Efficiency** | Lowest J/TH | AxeOS auto | Stock voltage | 65 °C ASIC, 85 °C regulator |
 
 - **Max hashrate** is for custom cooling and a supply that can take it. It climbs until heat, chip errors, power, or core current stops it. It is not for a stock cooler.
 - **Balanced** uses the same climbing logic with stock-cooler limits. AxeOS's own fan control aims 5 °C under the ASIC cap.
-- **Efficiency** never raises voltage above stock. Chip errors cost a clock, not more voltage, and voltage is trimmed while energy per good hash goes down. At a heat wall it trims voltage instead of only waiting. When a trim alone adds errors, it tries the trim again two clock steps lower. It usually settles near the lowest voltage the chip runs well. On a stock Gamma that is fewer TH/s for noticeably less power.
+- **Efficiency** starts with a stock-voltage ceiling. It responds to chip errors by lowering frequency rather than adding voltage. It also tries voltage reductions at a heat limit. If a trim costs more energy per good hash, it can retry the lower voltage two frequency steps down.
+
+The table shows presets, not permanent restrictions. Custom settings can override them within the board's hard range. Regulator limits apply only where the board reports those readings.
 
 `tools/simulate.py` runs the real tuner against a simulated Gamma 601 on a fast clock, so you can compare the modes in seconds:
 
@@ -94,21 +93,24 @@ python tools/simulate.py --cooling stock --ambient 24 --hours 8
 
 ### Download
 
-Prebuilt apps are attached to each [release](../../releases): Windows (x64; also runs on Windows on ARM), macOS (Apple silicon), and Linux (x64). They are not code-signed. No release has been published yet; until the first one, run it [from source](#from-source).
-
-- **Windows:** if SmartScreen says "Windows protected your PC", choose **More info**, then **Run anyway**.
-- **macOS:** if it says the app cannot be opened, right-click it, choose **Open**, then **Open** again.
-- **Linux:** extract the archive and run `Groundhog Tuner` inside the folder.
-
-A downloaded app keeps `config.json` and `history.db` in your user data folder:
-
-- Windows: `%APPDATA%\Groundhog Tuner`
-- macOS: `~/Library/Application Support/Groundhog Tuner`
-- Linux: `~/.config/groundhog-tuner`
+There is no published [release](https://github.com/Huldoser/groundhog-tuner/releases) yet. Run from source using Python 3.13, the version tested in CI.
 
 ### From source
 
-Run from a source checkout, the app keeps its settings next to the scripts. It needs Python 3.13 or newer and the two packages in `requirements.txt` (`requests` and `pywebview`).
+Choose **Code > Download ZIP** on GitHub and extract the archive, or clone the repository:
+
+```bash
+git clone https://github.com/Huldoser/groundhog-tuner.git
+cd groundhog-tuner
+```
+
+Follow the steps for your system below. Let the app create `config.json` on first start. [config.example.json](config.example.json) shows the defaults; you don't need to copy it.
+
+Source installs keep `config.json` and `history.db` next to the scripts. Packaged builds use a separate directory:
+
+- Windows: `%APPDATA%\Groundhog Tuner`
+- macOS: `~/Library/Application Support/Groundhog Tuner`
+- Linux: `$XDG_CONFIG_HOME/groundhog-tuner` or `~/.config/groundhog-tuner`
 
 #### Windows
 
@@ -148,7 +150,7 @@ The window uses GTK and WebKit from your distribution:
 
 | Distribution | Packages |
 | --- | --- |
-| Debian, Ubuntu | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1` |
+| Debian, Ubuntu | `sudo apt install python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1` |
 | Fedora | `sudo dnf install python3-gobject webkit2gtk4.1` |
 | Arch | `sudo pacman -S python-gobject webkit2gtk-4.1` |
 
@@ -165,13 +167,12 @@ python3 -m venv --system-site-packages .venv
 
 ### Updating
 
-An update never changes a value you saved: limits, modes, start clocks, nicknames, and location stay as they are.
+1. Quit the app and back up `config.json` and `history.db` outside the installation folder. Before the first release, file formats can change without a migration.
+2. For a clean Git checkout on `main`, run `git pull --ff-only`. For a ZIP install or a diverged checkout, install a fresh copy in a new folder instead. Copy your settings and history into the new folder before starting it. Keep the old folder until you've checked the new install.
+3. Refresh dependencies in the interpreter that runs the app: `python -m pip install -U -r requirements.txt` on Windows (x64 Python) or `.venv/bin/python -m pip install -U -r requirements.txt` on macOS and Linux.
+4. Check your saved limits and [privacy settings](#privacy) before resuming. New presets don't replace existing limits. When upgrading an older config, the app tries to keep one `config.backup-v<N>.json` per saved version. This does not back up history.
 
-- **Downloaded app:** replace it with the new version. `config.json` and `history.db` stay in your user data folder.
-- **From source:** run `git pull`, then `python -m pip install -U -r requirements.txt`. `config.json` and `history.db` are not in git, so a pull never touches them. Do not run `git clean -x`, which deletes them.
-- **A copy cloned before 2026-10-08:** the published history was cleaned that day, so `git pull` reports that the branches have diverged. Run `git fetch origin` and then `git reset --hard origin/main`. Neither touches `config.json` or `history.db`. Copy both somewhere safe first anyway: on a copy cloned before 2026-09-22, git itself still tracks `config.json`.
-- **New settings:** a newer version can add settings, each set to match how your older version behaved, and drop settings nothing uses any more. Before it rewrites `config.json` for that, it keeps the old file next to it as `config.backup-v<N>.json`.
-- **Your miners:** the app writes nothing to a miner until you press **Start Autotuner**. The one exception is a cooled miner that AxeOS left in overheat mode: the app clears that flag. With **Continue from current clocks** on (the default), each miner picks up from the clocks it is running.
+**Upgrading to settings format 4:** The app no longer collects weather or looks up locations. It drops those settings from the active configuration. Old backups can still contain a location, and older databases can retain unused weather readings. Your miner samples, reset markers and hardware change dates remain available.
 
 ## First start
 
@@ -179,44 +180,52 @@ On first start the app asks four questions:
 
 1. **Cooling:** stock, upgraded, or custom.
 2. **What you want most:** the most hashrate, a balance, or the lowest J/TH. Together with cooling this picks the mode for new miners. **Max hashrate** needs custom cooling and an explicit OK; otherwise "most hashrate" gives Balanced.
-3. **Watts per miner:** what your supply and wiring can give each miner. The tuner steps down above it. Blank uses each board's AxeOS max power (40 W on a Gamma).
+3. **Watts per miner:** enter a positive value to override the power preset for each miner. Blank uses the family's AxeOS maximum (40 W on a Gamma), except for Gamma 601 Max hashrate (47 W). This is not a shared power budget.
 4. **Privacy:** which internet features to switch on, each with what it is for. All of them start off (see [Privacy](#privacy)).
 
-If you switch on outdoor weather, the app explains why it needs your location and asks for it: type a city, or on Windows let the computer find it. Then **Scan Network** finds the miners on your subnet, or you add one by IP. **AutoTuner Settings** shows each miner's mode and limits. **Start Autotuner** starts tuning.
+After setup, **Scan Network** finds the miners on your subnet. To check just one miner, enter its address as both the starting and ending IP. **AutoTuner Settings** shows each miner's mode and limits. **Start Autotuner** starts tuning.
+
+### Monitor or tune
+
+Opening the dashboard starts **read-only monitoring**. It reports an overheat trip without clearing it. **Start Autotuner** lets the tuner adjust and recover selected miners. **Pause tuning** stops further adjustments but leaves the current clocks and fan settings in place. Restart and Reset to Baseline are separate commands.
+
+- **Best** sorts by all-time best difficulty, highest first. Hover for the full value. Sorting uses the full integer, not the rounded display.
+- **Odds/yr** estimates the chance of finding a solo block over a year at constant hashrate and network difficulty. Enable **Network difficulty** to see the estimate. A past best share doesn't change the odds.
+- **Activity** shows detailed tuning decisions. Click inside the log or focus it with Tab to scroll with the keyboard.
 
 ![AutoTuner settings](docs/autotuner.png)
 
+*Scroll down in AutoTuner Settings for the remaining limits and save controls.*
+
 ## How it tunes
 
-1. **Opening.** The app checks the live board and firmware, enables overclocking, and sets the fan for the mode. Nothing learned in an earlier session is saved; weather, paste, and voltage change too much between runs. A miner already hashing inside its limits continues from the clocks it runs now. A miner that is off, in overheat mode, faulted, or outside its limits starts from its start clocks (its board's stock clocks unless you change them). **Continue from current clocks** in Global Settings turns this off.
-2. **Fast start** (Global Settings, on by default). The app jumps frequency and voltage toward a point under the ASIC and regulator caps: 6 °C under in Max mode, 8 °C with auto fan. It holds each jump about a minute, and fits a line through the watts and temperatures it saw to aim the next one. Any limit crossed on the way sends it back to the last clocks that held. A cool chip reaches its sweet spot in minutes instead of hours.
-   - A chip hashes in several sections, and one can stop after a clock change while the rest keep going. The tuner then restarts the miner at stock clocks, goes back a little lower, and stays under that clock for the session. It does not raise voltage for it: that adds heat and does not bring the section back.
-3. **Steps down.** Frequency comes down when ASIC temperature, regulator temperature, power, core current, input voltage, or core-voltage droop crosses its limit.
-   - When the input voltage stops it, the Phase column says "held back by the supply" with the reading that stopped it, for example 4.89 V at 18 W. Then the supply or its wiring is the limit, not the chip. Hover over it to see what to check. Core-voltage droop gets its own hover too.
-   - The tuner never climbs or raises voltage into the core-current cap. The cap stays under the regulator's no-retry shutdown: 29 A of 30 A on a Gamma.
-   - Temperature caps stay at least 4 °C under the AxeOS overheat trip (75 °C ASIC, 105 °C regulator). Inside that margin the tuner sheds 20 MHz and 10 mV every 30 seconds, so AxeOS does not cut power and drop the clocks 100 MHz and 100 mV on its own.
-   - If AxeOS does trip, the tuner puts the clocks back on the saved minimum once the chip is cool. If AxeOS leaves the chip off in overheat mode, the tuner writes the minimum clocks, clears the flag, and restarts the miner once. In an auto-fan mode it also turns auto fan back on, which AxeOS switches off on a trip.
-4. **Steps up.**
-   - In Max hashrate and Balanced, voltage rises only when the ASIC error percentage is over the budget (2%). Frequency rises while errors stay inside it.
-   - A cool chip climbs up to 4 steps (20 MHz) per settle. Near a cap, or with errors over half the budget, it climbs one step.
-   - Each step is kept only if good hashrate held, or in Efficiency mode, only if energy per good hash held.
-5. **Holds.** At the frequency ceiling it trims voltage, then holds. The Phase column shows what is holding it. A hold under a hashrate or silicon wall climbs again once the chip is 3 °C cooler, or after 6 hours, while errors are at most half the budget.
-6. **Recovers.** It restarts a miner once when its settled errors stay far over the budget (10%), which AxeOS can leave after an overheat recovery. If a soft restart does not clear it, unplug the miner for 30 seconds.
+1. **Opening.** The app checks the live board and firmware, enables overclocking, and sets the fan for the mode. Nothing learned in an earlier session is saved; cooling and voltage can change between runs. A miner already hashing inside its limits continues from the clocks it runs now. A miner that is off, in overheat mode, faulted, or outside its limits starts from its start clocks (its board's stock clocks unless you change them). To start from your configured clocks instead, turn off **Continue from current clocks** in Global Settings.
+2. **Fast start** (off on new installations; existing choices are kept). The tuner uses the power and temperatures it sees to estimate the next jump in frequency and voltage. It aims for 6 °C below the temperature caps in Max mode, 8 °C below with auto fan. These are targets, not guarantees.
+3. **Steps down.** Heat, power, core current, low input voltage or excessive core-voltage droop can bring the frequency down. Hover over **Phase** to see what held the miner back. For example, low input voltage points to the supply or wiring.
+   - The trip guard starts at 72 °C ASIC or 102 °C regulator, 3 °C below the AxeOS cutoffs. It requests at least four frequency steps and one voltage step down, subject to the configured minimums. With default steps that's 20 MHz and 10 mV, with a 30-second settling interval.
+   - If AxeOS leaves a cooled chip off in overheat mode during tuning, the tuner can write minimum clocks, clear the flag and restart the miner. It restores auto fan in Balanced and Efficiency.
+4. **Steps up.** A cool chip can climb up to four frequency steps at a time. Max and Balanced can add voltage for excess chip errors, low hashrate, repeated above-target share rejects or a failed climb. The default chip-error budget is 2.5% for Gamma 601 Max and 2% otherwise. The tuner judges changes by good hashrate, or by energy per good hash in Efficiency. When a miner reports core current, voltage retries after a failed climb use the same current projection as a regular voltage step. This is an estimate, not a hardware cutoff.
+5. **Holds.** At the frequency ceiling the tuner can trim voltage. If more frequency stopped helping, it can retry after the chip cools by 2 °C or after two hours. Errors must be at most half the budget and the chip must be at least one temperature tolerance band below its cap.
+6. **Recovers during tuning.**
+   - After three consecutive polls showing a stalled chip section, the tuner can restart at stock clocks and work back toward a ceiling 15 MHz below the failed clock, subject to the minimum. It allows two such restarts per session.
+   - High settled errors can trigger one restart. The threshold is the greater of 10% and five times the error budget (12.5% for Gamma 601 Max).
+   - Flatline detection, on by default for new installs, can restart a miner whose hashrate reading stays frozen for at least a minute. If problems persist, stop tuning and check cooling and power. Switch off the supply before handling connections.
 
 The **Limits** screen shows each board's firmware, regulator, and chip limits, the tuner's hard range, and every mode's preset.
 
-## History and weather
+## History
 
 The **History** tab shows how each miner ran.
 
 - While the window is open, every miner is saved every 10 minutes in `history.db` next to `config.json`. Each sample has the clock, the 10-minute hashrate less the error share, the temperatures, and the power. A sample counts as settled once its setpoint and the miner's uptime are at least 10 minutes old, and the results use only settled samples.
 - The filters pick one miner or the whole fleet, a period (24 hours to everything, **Since reset**, or **Since change**), and a measure: good hashrate, efficiency (J/TH, lower is better), or clock.
-- **Outdoor weather is optional and off until you turn it on,** in the first-start questions or in **Global Settings > Internet**. It then comes from [Open-Meteo](https://open-meteo.com/) every 15 minutes, free for personal use and under CC BY 4.0, and gaps are filled from Open-Meteo's hourly history up to 92 days back. **When it runs best** and **Best combinations** compare results against outdoor temperature, time of day, and sky. That matters most when the miners breathe outdoor air.
-- **Settings > Weather Location** sets the place. Search for your city, or on Windows use **Use This Device's Location**. That needs Location on, with **Let desktop apps access your location** on. The app never looks up a location on its own. **Forget Location** removes the saved place.
+- **Best** and **Typical** use settled samples; the time chart includes all samples. Hover a point to see the readings, or click a miner's name in the legend to show just that miner.
 
 ### Reset to baseline
 
-Double-click a miner (or right-click and choose **Reset to Baseline**) to write its board's stock clocks and make them its start clocks. **Settings > Reset All to Baseline** does the same for every miner. Both ask first, and the reset is marked in the history. For new paste, a new cooler, or a new supply, set the date under **Edit Miner** ("Hardware changed on"). **Since change** then starts there.
+Double-click a miner to inspect its tuning limits. Clearing a field won't switch tuning off. To disable a miner, uncheck **Tune this miner**. You can copy limits between miners with the same board and mode. The app previews pasted values and asks for confirmation before saving higher limits. Review the changes: even identical boards can have different cooling and power supplies.
+
+Right-click a miner and choose **Reset to Baseline** to write its board's stock clocks and make them its start clocks. **Settings > Reset All to Baseline** does the same for every miner. Both ask first, and the reset is marked in the history. For new paste, a new cooler, or a new supply, set the date under **Edit Miner** ("Hardware changed on"). **Since change** then starts there.
 
 A miner shows as offline after three missed reads in a row (about 15 seconds). One missed read shows "no reply" under its phase. A reboot or a Wi-Fi blip looks like that.
 
@@ -224,40 +233,41 @@ A miner shows as offline after three missed reads in a row (about 15 seconds). O
 
 The Gamma 601 limits come from six repasted, custom-cooled boards on one Mean Well RSP-320-5 (5 V, 60 A):
 
-- **Max hashrate, verified on the 601:** 70 °C ASIC, 95 °C regulator, up to 1500 mV and 1100 MHz, and 29 A core current.
-- **Watt cap:** 50 W per miner, as a runaway guard; the supply is not the limit.
+- **Gamma 601 Max preset:** 71 °C ASIC, 100 °C regulator, up to 1500 mV and 1250 MHz, 29 A core current and a 2.5% chip-error budget. These are limits, not measured performance or recommended targets for other setups.
+- **Power:** 47 W per miner by default. Gamma's AxeOS estimate is regulator output plus 5 W, not power measured at the plug. Individual caps do not guarantee that a shared supply or its wiring can handle the load.
 - **Input floor:** 4.9 V, because the 5 V input sags in the wiring.
 
 These numbers are for that cooling and that supply. A stock Gamma, a weaker supply, or a warm room needs other limits, which is what Balanced and Efficiency are for. [docs/decisions.md](docs/decisions.md) has every choice with its reason.
 
 ## Development
 
-Install the checkers with the same interpreter, then add the push hook:
+Use an active Python 3.13 virtual environment with both sets of dependencies. To install the local pre-push hook in a Git checkout:
 
 ```bash
-python -m pip install -r requirements-dev.txt
+python -m pip install -r requirements.txt -r requirements-dev.txt
 pre-commit install
 ```
 
-`git push` then runs `ruff check`, `ruff format --check`, and `python -m unittest`, and stops if any fail. Run the same checks by hand with `pre-commit run --all-files --hook-stage pre-push`. GitHub Actions runs them on Windows, macOS, and Linux for every push and pull request.
+The hook runs `ruff check`, `ruff format --check`, and `python -m unittest`. GitHub Actions checks Windows, macOS, and Linux on pull requests and pushes to `main`. The Linux job requires 100% statement and branch coverage for the Python modules in the coverage configuration. It also runs the local page in Chrome with temporary settings and no live miners. For those browser tests, install Chrome and `playwright>=1.66.1`, set `GROUNDHOG_UI_TESTS=1`, and run `python -m unittest test_ui`.
 
-Every line and branch of the app is covered by a test. GitHub Actions measures it, and the Linux job fails under 100%. Check it before you push:
+To run the standard checks locally:
 
 ```bash
+pre-commit run --all-files --hook-stage pre-push
 python -m coverage run -m unittest
-python -m coverage report
+python -m coverage report --fail-under=100
 ```
 
-- **Updates keep saved values:** `test_upgrade.py` loads `config.json` as each earlier version saved it, from the original upstream app on, and checks that every value stays, that the old file is kept as a backup, and that the next start changes nothing.
+- **Updates keep saved values:** `test_upgrade.py` loads `config.json` as each earlier version saved it, from the original upstream app on, and checks that supported values survive, retired settings are removed, the old file is backed up, and the next start changes nothing.
 - **Rare tuner paths:** `test_autotune_session_paths.py` drives real tuning sessions against a scripted miner: silent replies, refused writes, trips, and a stop at each wait.
 - **Releases:** until the first release, `config.json` and `history.db` may change shape without a migration. Before tagging a release, run `python tools/snapshot_release.py vX.Y.Z` on the code being released and commit `test_fixtures/released/vX.Y.Z`. The release build refuses a tag without a matching snapshot. From then on, `test_upgrade.py` loads every released snapshot with the current code. A change that breaks one needs a migration (a `CONFIG_VERSION` step in `config.py`, or a schema step in `history.py`). Never edit or regenerate a released snapshot.
 
-- **The author's fleet:** `test_fleet.py` pins how a Gamma 601 in Max hashrate mode is tuned to a fingerprint of the tuner's answers taken before other boards and modes existed. A change that moves it changes that fleet's tuning.
+- **The author's fleet:** `test_fleet.py` compares decisions for a fixed grid of Gamma 601 Max readings against a fingerprint updated for the 2026-12-27 preset. A change that moves it changes that fleet's tuning.
 - **Every board and mode:** `test_modes.py` checks that each preset stays inside its board's limits, and that randomized readings never push a decision past them.
 - **A board AxeOS adds later:** copy its row from that release's `main/device_config.h` into `boards.py`. A board someone has verified gets its own entry in `VERIFIED_LIMITS`.
 - **Modes and their presets** live in `modes.py`.
 - **OS-specific code** (notifications, the clock format, window placement) lives in `desktop.py`.
-- **Prebuilt apps:** `pyinstaller --noconfirm packaging/groundhog-tuner.spec` builds the app for the OS you run it on. Pushing a `v*` tag builds all three on GitHub and opens a draft release.
+- **Packaging:** install PyInstaller and Pillow in the build environment, plus `pywebview[qt]` and the [required system libraries](.github/workflows/release.yml) on Linux. `pyinstaller --noconfirm packaging/groundhog-tuner.spec` builds for the current OS. The release workflow builds all three packages and creates a draft on a `v*` tag.
 
 ## Support the project
 
@@ -281,7 +291,7 @@ bc1qukvdcnwacf7v2w3uwedq4hugs4p38f5hwncjmh
 ### Send a board
 
 - **Wanted:** any experimental board from [the table above](#supported-boards), or a stock Gamma 601 with its stock cooler, so Balanced and Efficiency get tested on the setup they are made for.
-- **How:** open a [hardware offer](../../issues/new?template=hardware-offer.md) with the board and its setup, or email <huldoser@gmail.com>. Shipping details go by email. Do not post an address in the issue.
+- **How:** open a [hardware offer](https://github.com/Huldoser/groundhog-tuner/issues/new?template=hardware-offer.md) with the board and its setup, or email <huldoser@gmail.com>. Shipping details go by email. Do not post an address in the issue.
 - **What happens to it:** the board stays with the author as a test board and is not sent back. It runs with the tuner, the result is posted in its issue, and after a clean run its row in the table says Verified. There is no set date. A board that does not run cleanly stays experimental until the tuner handles it.
 
 ### Supporters
@@ -302,9 +312,9 @@ This is an unofficial tool. It is not affiliated with Hurllz, the Bitaxe project
 
 This program writes frequency, voltage, fan, and overclock settings to your miners.
 
-- **Max hashrate** runs above stock clocks and voltage. It is meant for custom cooling and a supply and wiring rated for it.
-- **Balanced** and **Efficiency** stay inside stock-cooler temperatures, but still change clocks AxeOS would not change on its own.
-- **Experimental boards** have not been run with this tuner by anyone yet.
+- **Max hashrate** can exceed stock clocks and voltage. Use it only with custom cooling and a supply and wiring rated for the load.
+- **Balanced** and **Efficiency** target lower temperatures but can still exceed stock clocks. None of these modes guarantees safe temperatures.
+- **Experimental boards** have no verified hardware run with this tuner.
 
 Overclocking can overheat the ASIC, the regulator, the board, the plug, or the wiring. That can damage hardware or start a fire. A stock cooler, a weak supply, a loose plug, or a warm room makes that more likely. You are responsible for the cooling, power, and limits on your own hardware. Read the settings before you start, and lower them if you are not sure.
 

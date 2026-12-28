@@ -80,7 +80,7 @@ jobs:
           cat > notes.md <<'NOTES'
           Builds for Windows (x64, also runs on Windows on ARM), macOS (Apple silicon), and Linux (x64).
 
-          These builds are not code-signed. Windows SmartScreen may say "Windows protected your PC": choose More info, then Run anyway. macOS may say the app "cannot be opened": right-click it, choose Open, then Open again. Linux: extract the archive and run "Groundhog Tuner" inside the folder.
+          These builds are not code-signed. Windows or macOS may block them or warn about an unverified publisher. If you cannot verify a download, do not bypass the warning. See the README for source installation. On Linux, extract the archive and run "Groundhog Tuner" inside the folder.
 
           Settings and history live in your user data folder, not next to the app.
           NOTES

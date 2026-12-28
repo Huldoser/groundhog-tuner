@@ -12,7 +12,7 @@ const GLOBAL_FIELDS = [
 ];
 // Global Settings switches for each read that leaves the local network.
 const INTERNET_SWITCHES = [
-  "weather_enabled", "network_stats_enabled", "pool_check_enabled", "firmware_check_enabled",
+  "network_stats_enabled", "pool_check_enabled", "firmware_check_enabled",
 ];
 const FALLBACK_PROMPT = "Set every miner to the Gamma 601 stock clocks (525 MHz / 1150 mV) and make those its start clocks?\n\nThe next Start Autotuner tunes every miner up from there.";
 const FALLBACK_MINER_PROMPT = "Set {miner} to the {board} stock clocks ({stock}) and make those its start clocks?\n\nHistory marks the reset, so Since reset can start there.";
@@ -37,7 +37,7 @@ let lastSnapshot = {
   prompts: { baseline: FALLBACK_PROMPT, miner_baseline: FALLBACK_MINER_PROMPT },
   controls: {
     status: "idle",
-    status_label: "Idle",
+    status_label: "Monitoring",
     reset_enabled: true,
     restart_all_enabled: true,
     scan_enabled: true,
@@ -82,7 +82,7 @@ function confirmAction({ title, message, confirmLabel, danger }) {
     ok.textContent = confirmLabel || "Confirm";
     ok.className = danger ? "danger" : "accent";
     openModal("confirm");
-    ok.focus();
+    (danger ? $("confirm-cancel") : ok).focus();
   });
 }
 
@@ -153,16 +153,18 @@ function applyControls(controls) {
   controls = controls || {};
   const status = controls.status || "idle";
   const pill = $("status-pill");
-  pill.textContent = controls.status_label || "Idle";
+  pill.textContent = controls.status_label || "Monitoring";
   pill.className = `pill ${status}`;
   $("updated").textContent = `Updated ${lastSnapshot.updated || "--:--:--"}`;
   const run = $("run");
   if (status === "running" || status === "stopping") {
-    run.textContent = status === "stopping" ? "Stopping…" : "Stop Autotuner";
+    run.textContent = status === "stopping" ? "Pausing…" : "Pause tuning";
+    run.title = "Stop adjustments and leave current clocks and fan settings in place.";
     run.className = status === "stopping" ? "danger is-busy" : "danger";
     run.dataset.action = "stop";
   } else {
     run.textContent = "Start Autotuner";
+    run.title = "Allow adjustments and automatic recovery on selected miners.";
     run.className = "accent";
     run.dataset.action = "start";
   }
@@ -223,7 +225,12 @@ function compareMiners(a, b) {
   if (av == null) return 1;
   if (bv == null) return -1;
   let result = 0;
-  if (typeof av === "number" && typeof bv === "number") result = av - bv;
+  // AxeOS can report two whole difficulties that round to the same JS number.
+  if (sortColumn === "best" && /^\d+$/.test(a.best_title) && /^\d+$/.test(b.best_title)) {
+    const left = BigInt(a.best_title);
+    const right = BigInt(b.best_title);
+    result = left < right ? -1 : left > right ? 1 : 0;
+  } else if (typeof av === "number" && typeof bv === "number") result = av - bv;
   else result = String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" });
   return sortDirection === "asc" ? result : -result;
 }
@@ -409,9 +416,11 @@ function renderCell(miner, column) {
 
 function renderTable(miners) {
   const rows = miners.slice().sort(compareMiners);
-  const key = `${selectedIp}|${sortColumn}|${sortDirection}|${JSON.stringify(rows)}`;
+  // Keep the clicked cell mounted so the browser can deliver a double-click.
+  const key = `${sortColumn}|${sortDirection}|${JSON.stringify(rows)}`;
   syncSortHeaders();
   if (key === tableKey) {
+    for (const tr of $("miner-body").rows) tr.classList.toggle("selected", tr.dataset.ip === selectedIp);
     $("empty").hidden = miners.length > 0;
     return;
   }
@@ -558,7 +567,6 @@ function applySnapshot(snapshot) {
   syncScan(snapshot.scan);
   renderNetwork(snapshot.network);
   renderFleet(snapshot.fleet, snapshot.miners || []);
-  if (typeof renderWeatherChip === "function") renderWeatherChip(snapshot.weather);
 }
 
 function windowFocused() {
@@ -850,7 +858,7 @@ async function openGlobal() {
     $(key).value = settings[key] == null ? "" : settings[key];
   });
   $("flatline_detection_enabled").checked = Boolean(settings.flatline_detection_enabled);
-  $("fast_start").checked = settings.fast_start !== false;
+  $("fast_start").checked = settings.fast_start === true;
   $("continue_from_live").checked = settings.continue_from_live !== false;
   fillSelect($("default_mode"), settings.modes || [], settings.default_mode);
   INTERNET_SWITCHES.forEach((key) => {
@@ -912,8 +920,8 @@ function matchesPreset(row) {
 
 function showModeNote(row) {
   const mode = tunerModes.find((item) => item.key === row.mode);
-  const custom = matchesPreset(row) ? "" : " Custom limits.";
-  $("tuner-mode-note").textContent = mode ? `${mode.summary}${custom}` : "";
+  const fan = row.mode === "max_hashrate" ? "100% fan. Custom cooling required." : "AxeOS auto fan.";
+  $("tuner-mode-note").textContent = mode && matchesPreset(row) ? mode.summary : `Custom limits. ${fan}`;
 }
 
 async function changeTunerMode() {
@@ -924,7 +932,8 @@ async function changeTunerMode() {
   const mode = tunerModes.find((item) => item.key === next);
   const yes = await confirmAction({
     title: "Change Mode",
-    message: `Replace ${row.name}'s limits with the ${mode ? mode.name : next} preset?\n\nSave keeps them; Cancel leaves this miner as it was.`,
+    message: `Replace ${row.name}'s limits with the ${mode ? mode.name : next} preset?\n\n${mode ? mode.summary : ""}\n\nSave keeps them; Cancel leaves this miner as it was.`,
+    danger: next === "max_hashrate",
     confirmLabel: "Replace",
   });
   if (!yes) {
@@ -952,18 +961,8 @@ function storeTunerForm() {
 }
 
 function validateTuner() {
+  // Replacing a number briefly empties the input. Only the checkbox changes consent.
   const row = tunerRows[tunerIndex];
-  const unused = row ? row.unused : [];
-  const empty = TUNER_FIELDS.some(
-    (field) => !unused.includes(field) && tunerField(field).value.trim() === "",
-  );
-  const box = $("tune-enabled");
-  if (empty) {
-    box.checked = false;
-    box.disabled = true;
-  } else {
-    box.disabled = false;
-  }
   if (row) showModeNote(row);
 }
 
@@ -1016,7 +1015,7 @@ function renderTunerList() {
   });
 }
 
-async function openTuner() {
+async function openTuner(ip = "") {
   const bridge = api();
   if (!bridge) return;
   setFormError("tuner-error", "");
@@ -1031,7 +1030,9 @@ async function openTuner() {
     name: miner.name || miner.label || miner.ip,
     label: miner.label,
     enabled: Boolean(miner.enabled),
-    fields: Object.assign({}, miner.fields),
+    board: miner.board,
+    reviewed: { ...miner.fields },
+    fields: { ...miner.fields },
     unused: miner.unused || [],
     mode: miner.mode || "",
     presets: miner.presets || {},
@@ -1040,38 +1041,115 @@ async function openTuner() {
     voltHint: miner.volt_hint || "",
     experimental: Boolean(miner.experimental),
   }));
+  const index = ip ? tunerRows.findIndex((row) => row.ip === ip) : 0;
+  if (index < 0 || !tunerRows.length) return;
   tunerIndex = -1;
+  tunerClipboard = null;
   renderTunerList();
   openModal("tuner");
-  if (tunerRows.length) showTuner(0);
+  showTuner(index);
+}
+
+const LIMIT_LABELS = {
+  min_freq: ["Minimum frequency", "MHz"], start_freq: ["Start frequency", "MHz"], max_freq: ["Maximum frequency", "MHz"],
+  min_volt: ["Minimum voltage", "mV"], start_volt: ["Start voltage", "mV"], max_volt: ["Maximum voltage", "mV"],
+  max_temp: ["ASIC temperature", "°C"], max_vr_temp: ["Regulator temperature", "°C"], max_watts: ["Power", "W"],
+  min_input_voltage: ["Input floor", "V"], max_error_percentage: ["Errors", "%"],
+  max_droop_mv: ["Droop", "mV"], max_core_amps: ["Core current", "A"],
+};
+
+function limitChanges(row, before, after) {
+  const changes = [];
+  for (const field of TUNER_FIELDS) {
+    if (row.unused.includes(field)) continue;
+    const old = before[field];
+    const next = after[field];
+    if (old === next || (old && next && Number(old) === Number(next))) continue;
+    const [label, unit] = LIMIT_LABELS[field];
+    const raised = !old || (field === "min_input_voltage" ? Number(next) < Number(old) : Number(next) > Number(old));
+    changes.push({ field, text: `${label}: ${old || "—"} → ${next || "—"} ${unit}`, raised });
+  }
+  return changes;
 }
 
 function copyTuner() {
-  tunerClipboard = {};
-  TUNER_FIELDS.forEach((field) => {
-    tunerClipboard[field] = tunerField(field).value;
-  });
+  storeTunerForm();
+  const { name, board, mode, fields, unused } = tunerRows[tunerIndex];
+  if (TUNER_FIELDS.some((key) => !unused.includes(key) && (!fields[key] || !Number.isFinite(Number(fields[key]))))) {
+    tunerClipboard = null;
+    showNotice({ title: "Incomplete limits", message: "Enter a number for each available limit before copying." });
+    return;
+  }
+  tunerClipboard = { name, board, mode, fields: { ...fields } };
 }
 
-function pasteTuner() {
-  if (!tunerClipboard) {
+async function pasteTuner() {
+  const source = tunerClipboard;
+  if (!source) {
     showNotice({ title: "No Data", message: "No row has been copied yet.", level: "warning" });
     return;
   }
-  TUNER_FIELDS.forEach((field) => {
-    const input = tunerField(field);
-    if (field in tunerClipboard && !input.disabled) input.value = tunerClipboard[field];
+  storeTunerForm();
+  const row = tunerRows[tunerIndex];
+  if (!source.board || source.board !== row.board || !source.mode || source.mode !== row.mode) {
+    showNotice({ title: "Incompatible limits", message: "Paste only between miners with the same board and mode. To change modes, select a preset first." });
+    return;
+  }
+  const changes = limitChanges(row, row.fields, source.fields);
+  if (!changes.length) {
+    showNotice({ title: "No changes", message: "These limits already match." });
+    return;
+  }
+  const raised = limitChanges(row, row.reviewed, source.fields).filter((item) => item.raised);
+  const danger = changes.some((change) => change.raised || raised.some((item) => item.field === change.field));
+  const yes = await confirmAction({
+    title: `Paste limits from ${source.name} to ${row.name}?`,
+    message: changes.map((change) => change.text).join("\n") +
+      (danger ? "\n\nCheck the receiving miner’s cooling, supply and wiring first." : "") +
+      "\n\nMode and tuning selection stay unchanged. Save to apply.",
+    confirmLabel: danger ? "Accept higher limits" : "Paste", danger,
   });
+  if (!yes || row !== tunerRows[tunerIndex]) return;
+  for (const field of TUNER_FIELDS) {
+    if (!row.unused.includes(field)) tunerField(field).value = source.fields[field];
+  }
   validateTuner();
   storeTunerForm();
+  // Only the changes actually shown in this preview have been acknowledged.
+  for (const { field } of changes) row.reviewed[field] = row.fields[field];
 }
 
 async function submitTuner(event) {
   event.preventDefault();
   const bridge = api();
   if (!bridge) return;
+  if (confirmResolver || $("tuner").hidden) return;
   storeTunerForm();
-  const result = await bridge.save_autotuner_settings(tunerRows);
+  const warnings = [];
+  for (const [index, row] of tunerRows.entries()) {
+    for (const key of TUNER_FIELDS) {
+      if (row.unused.includes(key)) continue;
+      const value = row.fields[key];
+      if ((!value && row.enabled) || (value && !Number.isFinite(Number(value)))) {
+        showTuner(index);
+        setFormError("tuner-error", `${row.name}: enter a number for ${LIMIT_LABELS[key][0]}.`);
+        tunerField(key).focus();
+        return;
+      }
+    }
+    const increases = limitChanges(row, row.reviewed, row.fields).filter((item) => item.raised);
+    if (increases.length) warnings.push(`${row.label}\n${increases.map((item) => item.text).join("\n")}`);
+  }
+  const payload = tunerRows.map(({ ip, enabled, mode, fields }) => ({ ip, enabled, mode, fields: { ...fields } }));
+  if (warnings.length) {
+    const yes = await confirmAction({
+      title: "Allow higher limits?",
+      message: `${warnings.join("\n\n")}\n\nCheck cooling, power supply and wiring before saving.`,
+      danger: true, confirmLabel: "Save higher limits",
+    });
+    if (!yes) return;
+  }
+  const result = await bridge.save_autotuner_settings(payload);
   if (!result.ok) {
     setFormError("tuner-error", result.message);
     return;
@@ -1142,7 +1220,6 @@ function bind() {
       const id = element.getAttribute("data-close");
       if (id === "scan") closeScan();
       else if (id === "confirm") settleConfirm(false);
-      else if (id === "location") closeLocation();
       else closeModal(id);
     });
   });
@@ -1154,7 +1231,6 @@ function bind() {
     if (!action) return;
     hideSettingsMenu();
     if (action === "global") openGlobal();
-    if (action === "location") openLocation();
     if (action === "tuner") openTuner();
     if (action === "restart-all") restartAll();
     if (action === "reset") onReset();
@@ -1185,7 +1261,7 @@ function bind() {
     if (!row || !row.dataset.ip) return;
     selectedIp = row.dataset.ip;
     renderTable(lastSnapshot.miners || []);
-    resetSelected();
+    openTuner(selectedIp);
   });
   $("miner-body").addEventListener("contextmenu", (event) => {
     const row = event.target.closest("tr");
@@ -1215,13 +1291,9 @@ function bind() {
         settleConfirm(false);
         return;
       }
-      const open = ["tuner", "global", "edit", "scan", "location"].find((id) => !$(id).hidden);
+      const open = ["tuner", "global", "edit", "scan"].find((id) => !$(id).hidden);
       if (open === "scan") {
         closeScan();
-        return;
-      }
-      if (open === "location") {
-        closeLocation();
         return;
       }
       if (open) {
@@ -1310,7 +1382,6 @@ async function submitSetup(event) {
     goal: checkedValue("setup-goal"),
     acknowledged: $("setup-ack").checked,
     supply_watts: $("setup-watts").value.trim(),
-    weather: $("setup-weather").checked,
     network_stats: $("setup-network-stats").checked,
     pool_check: $("setup-pool-check").checked,
     firmware_check: $("setup-firmware-check").checked,
@@ -1320,9 +1391,7 @@ async function submitSetup(event) {
     return;
   }
   closeModal("setup");
-  // Weather needs a place the user picks. Find miners once that is done.
-  if ($("setup-weather").checked) openLocation({ then: openScan });
-  else openScan();
+  openScan();
 }
 
 function startPolling() {

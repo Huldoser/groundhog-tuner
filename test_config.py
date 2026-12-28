@@ -94,6 +94,20 @@ class DataFolderTests(unittest.TestCase):
 
 
 class FileTests(TempConfigCase):
+    def test_copying_the_example_keeps_first_run_and_network_opt_in(self):
+        path = os.path.join(os.path.dirname(__file__), "config.example.json")
+        with (
+            open(path, encoding="utf-8") as source,
+            open(self.path, "w", encoding="utf-8") as target,
+        ):
+            target.write(source.read())
+        loaded = config.load_config()
+        self.assertFalse(loaded["setup_done"])
+        self.assertFalse(loaded["fast_start"])
+        for key in config.INTERNET_SWITCHES:
+            self.assertFalse(config.internet_switch_on(loaded, key))
+        self.assertEqual(loaded, config.get_default_config())
+
     def test_a_file_removed_between_the_check_and_the_read_is_recreated(self):
         with mock.patch("config.os.path.exists", return_value=True):
             loaded = config.load_config()

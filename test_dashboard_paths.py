@@ -218,7 +218,6 @@ class LoopTests(unittest.TestCase):
             mock.patch("dashboard.load_config", side_effect=OSError),
             mock.patch.object(app, "_refresh_network", side_effect=RuntimeError),
             mock.patch.object(app, "_refresh_firmware_if_due", side_effect=OSError),
-            mock.patch.object(app, "_refresh_weather_if_due", side_effect=OSError),
         ):
             app._network_loop()
         app._closed.wait.assert_called_once()
@@ -249,57 +248,7 @@ class LoopTests(unittest.TestCase):
         read.assert_not_called()
 
 
-class WeatherAndHistoryTests(unittest.TestCase):
-    def setUp(self):
-        self.place = {"name": "Moose Jaw", "latitude": 50.4, "longitude": -105.5}
-
-    def test_a_failed_read_tries_again_in_two_minutes(self):
-        with temp_config():
-            config.modify_config(
-                lambda saved: saved.update(location=self.place, weather_enabled=True)
-            )
-            app = TunerDashboard()
-            with mock.patch(
-                "dashboard.weather.read_current_weather", return_value=None
-            ):
-                app._refresh_weather_if_due(now=10_000.0)
-            self.assertEqual(
-                app._weather_checked,
-                10_000.0 - dashboard.weather.WEATHER_REFRESH_SECONDS + 120,
-            )
-
-    def test_backfill_stops_on_a_database_error_or_nothing_to_fill(self):
-        app = TunerDashboard()
-        with mock.patch(
-            "dashboard.history.oldest_missing_weather", side_effect=sqlite3.Error
-        ):
-            app._backfill_weather(self.place, 1_000_000.0)
-        with (
-            mock.patch("dashboard.history.oldest_missing_weather", return_value=None),
-            mock.patch("dashboard.weather.read_hourly_weather") as hourly,
-        ):
-            app._backfill_weather(self.place, 1_000_000.0)
-        hourly.assert_not_called()
-        with (
-            mock.patch(
-                "dashboard.history.oldest_missing_weather", return_value=999_000.0
-            ),
-            mock.patch("dashboard.weather.read_hourly_weather", return_value=[]),
-            mock.patch(
-                "dashboard.history.fill_missing_weather", side_effect=sqlite3.Error
-            ),
-        ):
-            app._backfill_weather(self.place, 1_000_000.0)
-        with (
-            mock.patch(
-                "dashboard.history.oldest_missing_weather", return_value=999_000.0
-            ),
-            mock.patch("dashboard.weather.read_hourly_weather", return_value=[]),
-            mock.patch("dashboard.history.fill_missing_weather", return_value=0),
-        ):
-            app._backfill_weather(self.place, 1_000_000.0)
-        self.assertFalse(any("Added outdoor" in line["text"] for line in app._log))
-
+class HistoryPathsTests(unittest.TestCase):
     def test_history_write_errors_are_logged(self):
         app = TunerDashboard()
         app._rows = [blank_miner_row("Alpha", "10.0.0.8")]
@@ -419,7 +368,15 @@ class BaselineTests(unittest.TestCase):
             )
 
 
-class SetupAndLocationTests(unittest.TestCase):
+class SetupAndLimitsTests(unittest.TestCase):
+    def test_setup_prefills_the_scan_range_from_the_local_address(self):
+        with temp_config(), mock.patch("dashboard.socket.socket") as socket:
+            socket.return_value.getsockname.return_value = ("192.0.2.10", 0)
+            setup = TunerDashboard().get_setup_state()
+        self.assertEqual(
+            setup["scan_range"], {"start": "192.0.2.1", "end": "192.0.2.254"}
+        )
+
     def test_setup_refuses_odd_answers_and_a_damaged_config(self):
         app = TunerDashboard()
         self.assertFalse(app.complete_setup(None)["ok"])
@@ -431,18 +388,6 @@ class SetupAndLocationTests(unittest.TestCase):
             self.assertTrue(done["ok"])
             self.assertEqual(config.load_config()["supply_watts"], "")
             self.assertFalse(app._wake.is_set())
-
-    def test_a_location_that_cannot_be_saved_or_cleared_is_reported(self):
-        place = {"name": "Moose Jaw", "latitude": 50.4, "longitude": -105.5}
-        app = TunerDashboard()
-        with mock.patch.object(app, "_store_location", return_value=False):
-            self.assertEqual(
-                app.save_location(place)["notice"]["title"], "Config file damaged"
-            )
-        with mock.patch("dashboard.modify_config", return_value=False):
-            self.assertEqual(
-                app.clear_location()["notice"]["title"], "Config file damaged"
-            )
 
     def test_one_section_set_for_two_miners_on_the_same_board(self):
         with temp_config([_gamma("10.0.0.8"), _gamma("10.0.0.9", "Beta")]):
@@ -595,7 +540,7 @@ class SettingsTests(unittest.TestCase):
             app = TunerDashboard()
             settings = app.get_global_settings()["settings"]
             settings["default_mode"] = "unknown"
-            for key in ("weather_enabled", *config.INTERNET_SWITCHES):
+            for key in config.INTERNET_SWITCHES:
                 settings.pop(key)
             config.modify_config(lambda saved: saved.update(pool_check_enabled=True))
             self.assertTrue(app.save_global_settings(settings)["ok"])
@@ -655,10 +600,65 @@ class BackgroundTests(unittest.TestCase):
         with mock.patch("dashboard.notify", side_effect=RuntimeError):
             TunerDashboard()._deliver_alerts(["Alpha is offline."])
 
+    def test_monitor_never_clears_a_trip_without_this_miners_active_session(self):
+        ip = "10.0.0.8"
+        app = TunerDashboard()
+        app._rows = [blank_miner_row("Alpha", ip)]
+        reply = {
+            "ASICModel": "BM1370",
+            "boardVersion": "601",
+            "version": "v2.15.3",
+            "temp": 44,
+            "vrTemp": 40,
+            "power": 12,
+            "overheat_mode": 1,
+        }
+        stored = _gamma()
+        with (
+            mock.patch("dashboard.get_miner_defaults", return_value=stored),
+            mock.patch("dashboard.patch_system", return_value=(True, "")) as patch,
+        ):
+
+            def check(**changes):
+                app._clear_cooled_overheat([(ip, dict(reply, **changes))])
+
+            check()
+            app.running = True
+            check()
+            event = app._miner_stops[ip] = threading.Event()
+            check()
+            worker = _Thread(ip)
+            app.threads = [worker]
+            check(power_fault="UV")
+            check(miningPaused=True)
+            check(boardVersion="402")
+            check(version="v2.0.0")
+            stored["enabled"] = False
+            check()
+            stored["enabled"] = True
+            patch.assert_not_called()
+            check()
+            patch.assert_called_once_with(ip, {"overheat_mode": 0})
+            patch.reset_mock()
+            event.set()
+            check()
+            patch.assert_not_called()
+
     def test_a_miner_removed_while_its_flag_is_checked_is_left_alone(self):
         app = TunerDashboard()
         app._rows = [blank_miner_row("Alpha", "10.0.0.8")]
-        reply = {"overheat_mode": 1, "temp": 40, "vrTemp": 40, "power": 3}
+        app.running = True
+        app._miner_stops["10.0.0.8"] = threading.Event()
+        app.threads = [_Thread("10.0.0.8")]
+        reply = {
+            "ASICModel": "BM1370",
+            "boardVersion": "601",
+            "version": "v2.15.3",
+            "overheat_mode": 1,
+            "temp": 40,
+            "vrTemp": 40,
+            "power": 12,
+        }
 
         def defaults(ip):
             app._rows = []
@@ -733,9 +733,6 @@ class PageApiTests(unittest.TestCase):
             "reset_baseline": (),
             "get_setup_state": (),
             "complete_setup": ({"a": 1},),
-            "get_location": (),
-            "search_location": ("Moose Jaw",),
-            "detect_location": (),
             "start_scan": ("10.0.0.1", "10.0.0.2"),
             "cancel_scan": (),
             "remove_miner_address": ("10.0.0.8",),

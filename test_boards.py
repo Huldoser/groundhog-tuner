@@ -255,6 +255,17 @@ class BoardLimitTests(unittest.TestCase):
         self.assertEqual(parse("max_core_amps", "40", ultra), 40.0)
         self.assertEqual(parse("max_freq", "2000"), 1250)
 
+    def test_limits_screen_shows_fast_start_headroom_by_mode(self):
+        for mode, expected in (
+            ("max_hashrate", "6 °C"),
+            ("balanced", "8 °C"),
+            ("efficiency", "8 °C"),
+        ):
+            with self.subTest(mode=mode):
+                sections = dashboard.hardware_limits(mode=mode)
+                rows = {k: v for section in sections for k, v, _ in section["rows"]}
+                self.assertEqual(rows["Fast start headroom"], expected)
+
     def test_limits_screen_fits_the_board(self):
         titles = [section["title"] for section in dashboard.hardware_limits()]
         self.assertIn("Voltage regulator (TPS546)", titles)
@@ -273,6 +284,7 @@ class BoardLimitTests(unittest.TestCase):
         self.assertNotIn("Regulator temperature", names)
         self.assertNotIn("Core current", names)
         self.assertIn("Nobody has verified", defaults["intro"])
+        self.assertIn("1.5", defaults["intro"])
         hex_rows = dashboard.hardware_limits(HEX_302)
         defaults = next(s for s in hex_rows if s["title"] == "Defaults for a new miner")
         floor = next(row for row in defaults["rows"] if row[0] == "Input voltage floor")
@@ -527,6 +539,7 @@ class DashboardBoardTests(unittest.TestCase):
                 self.assertEqual(asked["confirm"]["title"], "Unverified Boards")
                 self.assertIn("Supra 402", asked["confirm"]["message"])
                 self.assertIn("supra", asked["confirm"]["message"])
+                self.assertIn("1.5", asked["confirm"]["message"])
                 self.assertEqual(started, [])
                 self.assertFalse(app.running)
 

@@ -209,7 +209,6 @@ class FleetTests(unittest.TestCase):
             "limits_version": config.LIMITS_VERSION,
             "flatline_detection_enabled": False,
             "flatline_hashrate_repeat_count": 5,
-            "location": {"name": "Moose Jaw", "latitude": 50.4, "longitude": -105.5},
             "miners": [
                 dict(OLD_FLEET_MINER, ip=f"192.168.1.{100 + index}", nickname=name)
                 for index, name in enumerate(
@@ -233,10 +232,9 @@ class FleetTests(unittest.TestCase):
         for key, value in old.items():
             if key != "miners":
                 self.assertEqual(loaded[key], value, key)
-        # No first-run questions, weather and every other internet read stay
-        # on, new 601s join in Max mode.
+        # No first-run questions, existing internet reads stay on, and new
+        # 601s join in Max mode.
         self.assertTrue(loaded["setup_done"])
-        self.assertTrue(loaded["weather_enabled"])
         for key in config.INTERNET_SWITCHES:
             self.assertTrue(loaded[key], key)
         self.assertEqual(loaded["default_mode"], "max_hashrate")

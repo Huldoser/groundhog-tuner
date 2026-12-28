@@ -29,6 +29,17 @@ class SimulationTests(unittest.TestCase):
                 result["peak ASIC °C"], autotune.TRIP_SAFE_MAX_TEMP, results
             )
 
+    def test_opt_in_fast_start_on_both_coolers(self):
+        defaults = simulate.config.get_default_config()
+        self.assertFalse(defaults["fast_start"])
+        with mock.patch.object(
+            simulate.config,
+            "get_default_config",
+            return_value=dict(defaults, fast_start=True),
+        ):
+            self._check("stock", 30)
+            self._check("custom", 16)
+
     def test_stock_cooling_on_a_warm_day(self):
         self._check("stock", 30)
 

@@ -1,7 +1,9 @@
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 
 import history
 
@@ -25,21 +27,7 @@ def _info(**overrides):
     return info
 
 
-def _weather(now, temp=12.0, code=0):
-    return {
-        "outdoor_temp": temp,
-        "humidity": 60.0,
-        "apparent_temp": temp - 1,
-        "wind_speed": 10.0,
-        "cloud_cover": 5.0,
-        "precipitation": 0.0,
-        "weather_code": code,
-        "is_day": 1,
-        "fetched_at": now,
-    }
-
-
-def _sample(ts, ip="a", good=1000.0, power=17.0, settled=1, temp=12.0, code=0, **extra):
+def _sample(ts, ip="a", good=1000.0, power=17.0, settled=1, **extra):
     sample = {
         "ts": ts,
         "ip": ip,
@@ -54,14 +42,6 @@ def _sample(ts, ip="a", good=1000.0, power=17.0, settled=1, temp=12.0, code=0, *
         "power": power,
         "settled": settled,
         "phase": "hold",
-        "outdoor_temp": temp,
-        "humidity": 50.0,
-        "apparent_temp": temp,
-        "wind_speed": 5.0,
-        "cloud_cover": 0.0,
-        "precipitation": 0.0,
-        "weather_code": code,
-        "is_day": 1,
     }
     sample.update(extra)
     return sample
@@ -70,27 +50,17 @@ def _sample(ts, ip="a", good=1000.0, power=17.0, settled=1, temp=12.0, code=0, *
 class SampleTests(unittest.TestCase):
     def test_sample_prefers_the_ten_minute_rate_and_takes_errors_out(self):
         now = 1_800_000_000
-        sample = history.sample_from_info(
-            "a", "Alpha", _info(), "hold", True, _weather(now), now
-        )
+        sample = history.sample_from_info("a", "Alpha", _info(), "hold", True, now)
         self.assertEqual(sample["hashrate"], 1120)
         self.assertAlmostEqual(sample["good_hashrate"], 1120 * 0.99)
         self.assertEqual((sample["frequency"], sample["voltage"]), (550, 1150))
         self.assertEqual(sample["settled"], 1)
-        self.assertEqual(sample["outdoor_temp"], 12.0)
 
     def test_sample_falls_back_to_the_one_minute_rate(self):
         sample = history.sample_from_info(
-            "a", "Alpha", _info(hashRate_10m=0), "climb", True, None, 1
+            "a", "Alpha", _info(hashRate_10m=0), "climb", True, 1
         )
         self.assertEqual(sample["hashrate"], 1110)
-
-    def test_stale_or_missing_weather_is_not_stored(self):
-        now = 1_800_000_000
-        stale = _weather(now - history.CURRENT_WEATHER_MAX_AGE - 1)
-        sample = history.sample_from_info("a", "A", _info(), "", True, stale, now)
-        self.assertIsNone(sample["outdoor_temp"])
-        self.assertIsNone(sample["weather_code"])
 
     def test_a_dead_board_is_never_settled(self):
         sample = history.sample_from_info(
@@ -99,7 +69,6 @@ class SampleTests(unittest.TestCase):
             _info(hashRate=0, hashRate_1m=0, hashRate_10m=0),
             "",
             True,
-            None,
             1,
         )
         self.assertIsNone(sample["good_hashrate"])
@@ -113,6 +82,40 @@ class StoreTests(unittest.TestCase):
 
     def tearDown(self):
         self.directory.cleanup()
+
+    def test_existing_database_keeps_legacy_columns_and_reset_events(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executescript("""
+                CREATE TABLE samples (
+                    ts INTEGER NOT NULL, ip TEXT NOT NULL, name TEXT,
+                    frequency INTEGER, voltage INTEGER, hashrate REAL,
+                    good_hashrate REAL, error_pct REAL, asic_temp REAL,
+                    vr_temp REAL, power REAL, settled INTEGER NOT NULL DEFAULT 0,
+                    phase TEXT, outdoor_temp REAL, humidity REAL, apparent_temp REAL,
+                    wind_speed REAL, cloud_cover REAL, precipitation REAL,
+                    weather_code INTEGER, is_day INTEGER, PRIMARY KEY (ip, ts)
+                );
+                INSERT INTO samples (ts, ip, good_hashrate, settled, outdoor_temp)
+                VALUES (100, 'a', 850, 1, -7.5);
+                CREATE TABLE events (ts INTEGER NOT NULL, ip TEXT NOT NULL, kind TEXT NOT NULL);
+                INSERT INTO events VALUES (80, 'a', 'reset');
+            """)
+        saved = history.period_samples("reset", 700, ip="a", path=self.path)
+        self.assertEqual(
+            history.summarize(saved, "good_hashrate", ip="a")["best"]["value"], 850
+        )
+        self.assertNotIn("outdoor_temp", saved[0])
+        history.record_samples([_sample(100, good=900), _sample(700)], self.path)
+        self.assertEqual(history.last_events("reset", self.path), {"a": 80})
+        self.assertEqual(
+            [row["good_hashrate"] for row in history.load_samples(path=self.path)],
+            [900, 1000],
+        )
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(
+                db.execute("SELECT outdoor_temp FROM samples ORDER BY ts").fetchall(),
+                [(-7.5,), (None,)],
+            )
 
     def test_samples_and_events_round_trip(self):
         self.assertEqual(history.load_samples(path=self.path), [])
@@ -181,25 +184,6 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(history.day_start(""))
         self.assertIsNone(history.day_start("yesterday"))
 
-    def test_missing_weather_is_filled_from_the_nearest_hour(self):
-        history.record_samples(
-            [
-                _sample(10 * HOUR + 600, temp=None),
-                _sample(11 * HOUR + 2400, temp=None),
-                _sample(12 * HOUR, temp=5.0),
-            ],
-            self.path,
-        )
-        self.assertEqual(history.oldest_missing_weather(0, self.path), 10 * HOUR + 600)
-        hours = [
-            (10 * HOUR, {"outdoor_temp": 1.0, "weather_code": 3}),
-            (12 * HOUR, {"outdoor_temp": 2.0, "weather_code": 61}),
-        ]
-        self.assertEqual(history.fill_missing_weather(hours, self.path), 2)
-        temps = [row["outdoor_temp"] for row in history.load_samples(path=self.path)]
-        self.assertEqual(temps, [1.0, 2.0, 5.0])
-        self.assertIsNone(history.oldest_missing_weather(0, self.path))
-
 
 class RecorderTests(unittest.TestCase):
     def setUp(self):
@@ -219,7 +203,7 @@ class RecorderTests(unittest.TestCase):
             ("b", "Beta", _info(), "climb"),
             ("c", "Gone", "c -> Error: timeout", ""),
         ]
-        return self.recorder.observe(readings, _weather(self.now))
+        return self.recorder.observe(readings)
 
     def test_first_write_waits_a_full_interval_then_saves_every_live_miner(self):
         self.assertEqual(self._observe(), 0)
@@ -283,59 +267,35 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(summary["best"])
         self.assertEqual(len(summary["series"]), 2)
 
-    def test_best_typical_heatmap_and_combinations(self):
-        samples = []
-        # Cool clear mornings run faster than warm cloudy afternoons.
-        for day in range(1, 5):
-            for minute in range(0, 60, 10):
-                morning = self._hour(day, 8) + minute * 60
-                samples.append(_sample(morning, good=1100.0 + day, temp=4.0, code=0))
-                afternoon = self._hour(day, 15) + minute * 60
-                samples.append(_sample(afternoon, good=1000.0, temp=16.0, code=3))
-        samples.append(_sample(self._hour(6, 8), good=5000.0, settled=0, temp=4.0))
-        summary = history.summarize(samples, "good_hashrate", ip="a")
-
-        self.assertEqual(summary["best"]["value"], 1104.0)
-        self.assertEqual(summary["best"]["daypart"], "morning")
-        self.assertEqual(summary["best"]["sky"], "clear")
-        self.assertEqual(summary["sample_count"], 49)
-        self.assertEqual(summary["settled_count"], 48)
-        top = summary["combos"][0]
-        self.assertEqual(
-            (top["band_label"], top["daypart"], top["sky"]),
-            ("3–6 °C", "morning", "clear"),
-        )
-        self.assertEqual(top["count"], 24)
-        self.assertEqual(summary["combos"][-1]["sky"], "cloudy")
-        bands = [band["low"] for band in summary["heatmap"]["bands"]]
-        self.assertEqual(bands, [15, 3])
-        hours = {(cell["band"], cell["hour"]) for cell in summary["heatmap"]["cells"]}
-        self.assertEqual(hours, {(3, 8), (15, 15)})
-        self.assertLess(summary["trend_per_c"], 0)
-        self.assertEqual((summary["outdoor_low"], summary["outdoor_high"]), (4.0, 16.0))
-
-    def test_efficiency_ranks_the_lowest_first(self):
-        samples = []
-        for minute in range(0, 60, 10):
-            samples.append(
-                _sample(self._hour(2, 3) + minute * 60, power=16.0, temp=1.0)
-            )
-            samples.append(
-                _sample(self._hour(2, 14) + minute * 60, power=20.0, temp=20.0)
-            )
-        summary = history.summarize(samples, "efficiency", ip="a")
-        self.assertAlmostEqual(summary["best"]["value"], 16.0)
-        self.assertEqual(summary["combos"][0]["daypart"], "night")
-        self.assertLess(summary["combos"][0]["value"], summary["combos"][1]["value"])
-
-    def test_short_combinations_and_flat_weather_are_not_ranked(self):
+    def test_best_and_typical_exclude_unsettled_readings_but_chart_shows_them(self):
+        start = self._hour(1, 8)
         samples = [
-            _sample(self._hour(3, 10) + minute * 60, temp=10.0)
-            for minute in range(0, 20, 10)
+            _sample(start, good=900),
+            _sample(start + 600, good=1100),
+            _sample(start + 1200, good=5000, settled=0),
         ]
         summary = history.summarize(samples, "good_hashrate", ip="a")
-        self.assertEqual(summary["combos"], [])
-        self.assertIsNone(summary["trend_per_c"])
+        self.assertEqual(summary["best"]["value"], 1100)
+        self.assertEqual(summary["best"]["ts"], start + 600)
+        self.assertEqual(summary["best"]["asic_temp"], 64.0)
+        self.assertEqual(summary["typical"], 1000)
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["settled_count"], 2)
+        self.assertEqual(
+            [point[1] for point in summary["series"]["a"]], [900, 1100, 5000]
+        )
+
+    def test_best_efficiency_is_the_lowest_settled_reading(self):
+        samples = [_sample(100, power=16.0), _sample(700, power=20.0)]
+        summary = history.summarize(samples, "efficiency", ip="a")
+        self.assertAlmostEqual(summary["best"]["value"], 16.0)
+        self.assertAlmostEqual(summary["typical"], 18.0)
+
+    def test_efficiency_omits_samples_without_power(self):
+        samples = [_sample(100), _sample(700, power=None), _sample(1300)]
+        summary = history.summarize(samples, "efficiency", ip="a")
+        self.assertEqual(summary["series"]["a"], [[100, 17.0], [1300, 17.0]])
+        self.assertEqual(summary["settled_count"], 2)
 
     def test_long_series_are_averaged_down(self):
         start = self._hour(1, 0)
@@ -361,9 +321,6 @@ class EdgeTests(unittest.TestCase):
         history.record_samples([], self.path)
         self.assertFalse(os.path.exists(self.path))
         self.assertEqual(history.last_events("reset", self.path), {})
-        self.assertIsNone(history.oldest_missing_weather(0, self.path))
-        self.assertEqual(history.fill_missing_weather([(0, {})], self.path), 0)
-        self.assertEqual(history.fill_missing_weather([], self.path), 0)
 
     def test_readings_that_are_not_finite_are_dropped(self):
         self.assertIsNone(history._number(float("nan")))
@@ -378,9 +335,6 @@ class EdgeTests(unittest.TestCase):
             "frequency",
         )
         self.assertEqual(points[0]["value"], 950)
-
-    def test_an_hour_outside_the_day_counts_as_night(self):
-        self.assertEqual(history.daypart(24), ("night", "Night"))
 
     def test_an_unknown_metric_falls_back_to_good_hashrate(self):
         samples = [_sample(100), _sample(700)]

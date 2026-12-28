@@ -1686,6 +1686,17 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(autotune.core_amps_cap({"max_core_amps": 26}), 26.0)
         self.assertEqual(autotune.core_amps_cap({"max_core_amps": 35}), 29.0)
 
+    def test_current_projection_uses_the_voltage_after_clamping(self):
+        decision = autotune.decide_adjustment(
+            **_limits(
+                error_percentage=5,
+                core_current=28.8,
+                max_core_amps=29,
+                max_volt=1105,
+            )
+        )
+        self.assertEqual(decision, (500, 1105, "increase voltage"))
+
     def test_core_current_over_the_cap_steps_down_and_blocks_the_climb(self):
         base = {
             "current_frequency": 1000,
@@ -6123,7 +6134,8 @@ class InstallAndConfigTests(unittest.TestCase):
         self.assertNotIn('id="start"', html)
         self.assertNotIn('id="stop"', html)
         self.assertNotIn("start_label", script)
-        self.assertIn("Stopping…", script)
+        self.assertIn("Pausing…", script)
+        self.assertIn("Pause tuning", script)
         self.assertIn('id="network-diff"', html)
         self.assertNotIn('id="add-menu"', html)
         self.assertNotIn('id="add-open"', html)

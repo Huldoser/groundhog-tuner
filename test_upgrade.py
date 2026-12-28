@@ -245,6 +245,29 @@ class ConfigFileCase(unittest.TestCase):
 
 
 class UpgradeTests(ConfigFileCase):
+    def test_version_three_retires_weather_keys_and_preserves_the_original(self):
+        saved = dict(
+            MODES_ADDED,
+            config_version=3,
+            location=BOARDS_RECORDED["location"],
+            weather_enabled=True,
+            network_stats_enabled=False,
+            pool_check_enabled=True,
+            firmware_check_enabled=False,
+        )
+        raw = self._write(saved)
+        loaded = config.load_config()
+        self.assertNotIn("location", loaded)
+        self.assertNotIn("weather_enabled", loaded)
+        self.assertEqual(loaded["config_version"], 4)
+        self.assert_kept(saved, loaded)
+        self.assertEqual(json.loads(self._on_disk()), loaded)
+        with open(config.backup_path(3), "rb") as handle:
+            self.assertEqual(handle.read(), raw)
+        self._fresh_process()
+        self.assertEqual(config.load_config(), loaded)
+        self.assertEqual(self._backups(), ["config.backup-v3.json"])
+
     def test_every_older_format_keeps_every_saved_value(self):
         for name, saved in OLDER_FORMATS.items():
             with self.subTest(name):
@@ -270,7 +293,7 @@ class UpgradeTests(ConfigFileCase):
         # Before modes, every 601 was tuned the Max hashrate way.
         self.assertEqual((miner["board"], miner["mode"]), ("601", "max_hashrate"))
         self.assertTrue(loaded["setup_done"])
-        self.assertTrue(loaded["weather_enabled"])
+        self.assertNotIn("weather_enabled", loaded)
         for key in config.INTERNET_SWITCHES:
             self.assertTrue(loaded[key], key)
 
@@ -307,6 +330,7 @@ class UpgradeTests(ConfigFileCase):
 
     def test_a_current_config_is_not_rewritten_or_copied(self):
         current = copy.deepcopy(MODES_ADDED)
+        current.pop("weather_enabled")
         current["config_version"] = config.CONFIG_VERSION
         for key in config.INTERNET_SWITCHES:
             current[key] = False
@@ -320,6 +344,7 @@ class UpgradeTests(ConfigFileCase):
 
     def test_a_newer_versions_settings_survive_this_version(self):
         newer = copy.deepcopy(MODES_ADDED)
+        newer.pop("weather_enabled")
         newer["config_version"] = 99
         newer["limits_version"] = 99
         newer["setting_from_the_future"] = {"keep": "me"}
@@ -350,6 +375,7 @@ class UpgradeTests(ConfigFileCase):
 
     def test_a_file_notepad_saved_with_a_byte_order_mark_still_loads(self):
         current = copy.deepcopy(MODES_ADDED)
+        current.pop("weather_enabled")
         current["config_version"] = config.CONFIG_VERSION
         for key in config.INTERNET_SWITCHES:
             current[key] = True

@@ -17,15 +17,15 @@ It was called Groundhog Gamma Tuner until October 2026. The name lives in `deskt
 
   ```sh
   python -m coverage run -m unittest
-  python -m coverage report
+  python -m coverage report --fail-under=100
   ```
 
 ## Supported boards and operating systems
 
 - Boards are the rows of `boards.BOARDS`, copied from ESP-Miner `main/device_config.h` at `AXEOS_SOURCE`. A board AxeOS adds later is one new row from that release. Do not guess hardware numbers; cite the source file and tag.
-- Keep the live `boards.board_for_info` check and the session check that the live board matches the saved one. Forks and unknown boards are refused. NerdQAxe++ (a fork) is the first candidate once several Bitaxe boards are verified; see `docs/roadmap.md`.
-- Only boards in `VERIFIED_LIMITS` are verified (today the 601). Every other board tunes inside `preset_limits` and needs a one-time `experimental_ok` confirmation on Start.
-- Official AxeOS from `AXEOS_MIN_VERSION` (v2.11.0). Versions newer than `AXEOS_TESTED_VERSION` tune with a warning.
+- Keep the live `boards.board_for_info` check and the session check that the live board matches the saved one. Unknown boards and mismatched ASICs are refused. Forks are unsupported; the reported fields do not authenticate firmware. NerdQAxe++ (a fork) is the first candidate once several Bitaxe boards are verified; see `docs/roadmap.md`.
+- Only boards in `VERIFIED_LIMITS` are verified (today the 601). Every other board needs a one-time `experimental_ok` confirmation on Start. `boards.preset_limits` caps voltage at the top preset but allows frequency up to 1.5 times the top preset, rounded to 5 MHz.
+- Official AxeOS from `AXEOS_MIN_VERSION` (v2.11.0). `firmware_check` warns on a newer major/minor series than `AXEOS_TESTED_VERSION`, not a later patch in the same series.
 - The window is pywebview: WebView2 on Windows, Cocoa on macOS, GTK (or Qt) on Linux. The page is a local file inside the window. Do not add Docker, a network web server, Flask, a headless mode, or a Raspberry Pi service; the owner chose a desktop window only.
 - Windows 10 and 11, on x64 PCs and on Windows on ARM. The window process must be 64-bit (x64) Python: on an x64 PC it starts directly; pywebview's .NET helper does not load in the ARM64 build, so `main.py` restarts an ARM64 process in the x64 one. Windows-11-only calls (square window corners) must fail quietly on Windows 10. macOS and Linux start directly.
 - OS-specific code lives in `desktop.py` and stays behind a platform check, so every module imports on all three systems and the tests run on all three in CI.
@@ -36,8 +36,8 @@ It was called Groundhog Gamma Tuner until October 2026. The name lives in `deskt
 Privacy matters most to the owner.
 
 - No account, analytics, telemetry, crash reports, or update pings. Nothing is ever sent to the author.
-- Every read that leaves the local network gets its own switch (`weather_enabled` or one of `config.INTERNET_SWITCHES`), off in a new config and explained in the first-run setup, Global Settings > Internet, and the README's Privacy table.
-- The location is only ever one the user typed or asked this device for.
+- Every read that leaves the local network gets its own switch in `config.INTERNET_SWITCHES`, off in a new config and explained in the first-run setup, Global Settings > Internet, and the README's Privacy table.
+- Monitoring alone must never write to a miner. Recovery requires an active tuning session for that miner.
 
 ## Dependencies
 
@@ -91,7 +91,7 @@ Applies to `autotune.py`, `boards.py`, `modes.py`, `tools/simulate.py`, and thei
 - Pure functions take board values as arguments that default to the 601's (`clamp_limits(limits, board)`, `ramp_target(..., board=)`, `asic_off_watts`, `vr_temp_required`, `hashrate_per_mhz`). A board without a regulator sensor passes `vr_temp_required=False`, so a missing `vrTemp` does not hold the climb; that branch keeps its own `DecisionTests` case.
 - Leave `GAMMA601_LIMITS` and the 601's `VERIFIED_LIMITS` unchanged unless the user asks. The user asked for the current values on 2026-12-27 (1250 MHz hard cap, 71°C ASIC / 100°C VR with a 3°C firmware trip margin, 1500 mV max and hard cap, 47 W supply guard, 2.5% error budget, 29 A core current). Those numbers match this cooling and this supply.
 - An update never changes a value the user saved: new defaults reach new miners only, and `_record_limits_version` just stamps `LIMITS_VERSION` on an older config. Do not add a load-time step that rewrites saved limits; tell the user to change them in AutoTuner Settings instead.
-- `HARD_MIN_FREQ` is 350 MHz, the lowest BM1370 preset in AxeOS v2.15.1. `HARD_MIN_VOLT` stays 1000 mV, the lowest BM1370 voltage preset, because voltage is stepped down only after frequency is already at its floor. The trip guard and a heat retreat with error margin are the exceptions.
+- `HARD_MIN_FREQ` is 350 MHz, the lowest BM1370 preset in the GammaDuo list. `HARD_MIN_VOLT` stays 1000 mV, the lowest BM1370 voltage preset. Voltage can fall above the frequency floor during trimming, heat retreats and trip protection.
 
 ### Modes
 
@@ -102,7 +102,7 @@ Applies to `autotune.py`, `boards.py`, `modes.py`, `tools/simulate.py`, and thei
 ### Pinned results
 
 - `tools/simulate.py` runs `monitor_and_adjust` against a simulated Gamma 601 on a fake clock. `test_simulation.py` checks that Max gets the most hashrate, Efficiency the lowest J/TH, and Balanced stays inside its caps. A change to the session that moves those results needs a reason.
-- `test_fleet.py` pins the owner's fleet (Gamma 601, Max hashrate) to `FLEET_DECISIONS_SHA256`, a fingerprint of the tuner's answers taken from the code before boards and modes existed. Other boards and modes must not move it. Update it only when the user asks to change how their fleet is tuned.
+- `test_fleet.py` pins the owner's fleet (Gamma 601, Max hashrate) to `FLEET_DECISIONS_SHA256`, a fingerprint over a fixed grid of readings, updated for the 2026-12-27 Max preset. Other boards and modes must not move it. Update it only when the user asks to change how their fleet is tuned.
 - `EveryBoardTests` in `test_modes.py` keeps every board's presets and decisions inside its limits.
 
 ## AxeOS client and network reads
@@ -115,17 +115,16 @@ Applies to `autotune.py`, `boards.py`, `modes.py`, `tools/simulate.py`, and thei
 - A missing `errorPercentage` skips that miner (every ASIC reports it in v2.15.3).
 - Read `ASICModel` and `boardVersion` through `boards.board_for_info`, the ASIC temperature through `boards.asic_temp` (the hotter of `temp` and `temp2`), and core current through `core_current_amps(info, board)`: on INA260 boards `current` is input current and `vrTemp` is 0. `asicCount` is not in the reply; it comes from the board table.
 - The network panel probes the TCP port of each pool the miners report (`stratumURL`/`stratumPort` and the fallback pair). Two other HTTP reads stay as they are, and they are not miner endpoints: `DIFFICULTY_URL` for mempool difficulty and `FIRMWARE_RELEASES_URL` for the official stable-tag notice, both in `dashboard.py`. Each of the three runs only while its switch in `config.INTERNET_SWITCHES` is on (`pool_check_enabled`, `network_stats_enabled`, `firmware_check_enabled`); `_network_loop` reads them every round.
-- Weather reads live in `weather.py` and are not miner endpoints either: Open-Meteo forecast (current every 15 minutes, hourly for backfill), Open-Meteo geocoding for a typed place, and one Nominatim reverse lookup with the app's `User-Agent` after a device location. The device location comes from Windows `GeoCoordinateWatcher` through PowerShell, with no extra package, only when the user clicks for it, and is rounded to `weather.DEVICE_DECIMALS` before it is named or saved.
 
 ## `config.json`
 
 - Writes go through `save_config` / `_write_config`: hold `_config_lock`, write a temp file in the same directory, then `os.replace` onto `config.json`. Never open `config.json` for writing directly.
 - A `JSONDecodeError` keeps `_last_good_config`. `_drop_retired_keys` removes `RETIRED_GLOBAL_KEYS` and each miner's `RETIRED_MINER_KEYS` (learned setpoints from older versions) on load and save.
 - `detect_miners` checks `boards.board_for_info` before `new_miner_record`, and the record saves that board's version as `board`. `add_miner` does not perform that check.
-- `board_limits(board, config)` fills a new record: the 601 gets `GAMMA601_LIMITS`, other boards get preset-bound caps (65°C / 85°C, the regulator's warning current, the family's `maxPower`), and a limit the board has no sensor for (`Board.unused_limit_fields`) is saved blank. A miner on an unverified board gets `experimental_ok` once its first Start is confirmed.
-- An update never changes a value the user saved: it only adds missing keys, drops `RETIRED_*_KEYS`, and stamps versions. Before it rewrites the file it keeps the original as `config.backup-v<saved config_version>.json` (gitignored, never overwritten).
-- `_record_boards` brings an older config up to `CONFIG_VERSION` once: version 1 gives each miner its board ("601" before boards were recorded), version 2 its mode (Max hashrate on a 601) and marks an existing config `setup_done` with weather on, version 3 turns every `INTERNET_SWITCHES` key on, as those reads ran before they had switches.
-- A fresh config has `default_mode` Balanced, `setup_done` false, `weather_enabled` and every `INTERNET_SWITCHES` key false, and a blank `supply_watts` until the first-run setup sets them.
+- `board_limits(board, config, mode)` fills a new record. Only Max hashrate on a 601 gets `GAMMA601_LIMITS` (47 W); the other presets use the family's `maxPower`. A positive `supply_watts` overrides either. Unsupported sensor fields (`Board.unused_limit_fields`) stay blank. A miner on an unverified board gets `experimental_ok` once its first Start is confirmed.
+- Upgrades preserve saved settings that are still supported, add missing keys, drop `RETIRED_*_KEYS`, and stamp versions. Before rewriting, the app tries to keep the original as `config.backup-v<saved config_version>.json` (gitignored, never overwritten). This is a best-effort backup, not a substitute for a user backup.
+- `_record_boards` brings an older config up to `CONFIG_VERSION` once: version 1 gives each miner its board ("601" before boards were recorded), version 2 its mode (Max hashrate on a 601) and marks an existing config `setup_done`, version 3 turns every `INTERNET_SWITCHES` key on, as those reads ran before they had switches. Version 4 retires two obsolete keys after a backup.
+- A fresh config has `default_mode` Balanced, `setup_done` false, `fast_start` and every `INTERNET_SWITCHES` key false, a blank `supply_watts`, and flatline detection on. Keep `config.example.json` identical to `config.get_default_config()`; missing version fields can trigger legacy upgrade defaults.
 - `config.data_dir()` puts the file beside the scripts, or in the user's data folder for a packaged build. `config.json` stays gitignored.
 
 ## Releases and saved data
@@ -141,9 +140,9 @@ From the first release on:
 
 ## Dashboard window
 
-Applies to `dashboard.py`, `history.py`, `weather.py`, and `web/`.
+Applies to `dashboard.py`, `history.py`, and `web/`.
 
-- The window loads an absolute path to `web/index.html` with `js_api=DashboardApi`. A relative `url` makes pywebview start its own server.
+- The window passes an absolute path to `web/index.html` with `js_api=DashboardApi`. pywebview 6.2.1 serves both absolute and relative filesystem paths over loopback. Keep the dashboard local to this computer; do not expose a LAN listener.
 
   ```python
   page = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "index.html")
@@ -151,8 +150,8 @@ Applies to `dashboard.py`, `history.py`, `weather.py`, and `web/`.
   ```
 
 - A new page action is a public method on `DashboardApi` plus a call through `api()` in `web/app.js` (`const bridge = api(); if (bridge) bridge.start_autotuner();`). Method names stay public; pywebview skips `_` names. The page polls `get_snapshot`.
-- The page is `web/index.html`, `web/app.css`, `web/app.js`, and `web/history.js` (the History screen and the weather location dialog). Keep it plain: no npm, framework, bundler, chart library, or extra listener. Charts are inline SVG drawn in `history.js`, with the categorical `--series-*` colors in fixed order by miner.
+- The page is `web/index.html`, `web/app.css`, `web/app.js`, and `web/history.js` (the History screen). Keep it plain: no npm, framework, bundler, chart library, or extra listener. Charts are inline SVG drawn in `history.js`, with the categorical `--series-*` colors in fixed order by miner.
 - OS-specific helpers (notifications, the clock format, Windows window placement) live in `desktop.py`; `dashboard.py` calls `notify`, `format_local_time`, and `snap_fullscreen_window`. The window opens maximized on every OS.
 - On first start (`setup_done` false) the page opens the setup dialog: `get_setup_state`, then `complete_setup` maps cooling and goal to the mode for new miners through `setup_mode`.
 - AutoTuner Settings sends each row's `presets` per mode, the board's `unused` fields (no sensor), and a `custom` flag. The network panel shows the pools the miners report (`pool_targets`), not a fixed list.
-- The History screen reads `get_history`. The display loop hands each round of readings to `history.HistoryRecorder`, which writes `history.db` next to `config.json` every 10 minutes. Outdoor weather is read only while `weather_enabled` is on. Tests that touch it run under a temporary config.
+- The History screen reads `get_history`. The display loop hands each round of readings to `history.HistoryRecorder`, which writes `history.db` next to `config.json` every 10 minutes. Tests that touch it run under a temporary config.

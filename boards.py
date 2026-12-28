@@ -270,7 +270,7 @@ def _current_cap(regulator):
 
 
 def preset_limits(family, vr_chip):
-    """Limits for a board nobody has verified: inside its ASIC's AxeOS presets.
+    """Limits for an unverified board, derived from its ASIC's AxeOS presets.
 
     Frequency may reach 1.5 times the top preset; heat, current, and power
     still stop a climb first. Voltage stops at the top preset.
@@ -339,8 +339,8 @@ def board_for_info(info):
     """The BOARDS row this /api/system/info reply describes, or None.
 
     The board version has to be in the table and the reported ASIC has to be
-    the one AxeOS puts on that board. A fork or a board AxeOS added after
-    AXEOS_SOURCE is None.
+    the one AxeOS puts on that board. A fork reporting that same pair cannot
+    be distinguished from official firmware by this check.
     """
     if not isinstance(info, dict):
         return None
@@ -387,8 +387,8 @@ def firmware_check(info):
     """(problem, note) for the AxeOS version this reply reports.
 
     `problem` stops tuning: firmware older than AXEOS_MIN_VERSION. `note` is a
-    warning only: a version newer than the one this tuner was checked against,
-    or one it cannot read.
+    warning only: a newer major/minor series than the one checked, or a
+    version it cannot read. Newer patches in the same series do not warn.
     """
     version = firmware_version(info)
     shown = str((info or {}).get("version") or "unknown").strip()
