@@ -1483,6 +1483,8 @@ class TunerDashboard:
         self._scan_cancel = threading.Event()
         self._scan_running = False
         self._close_requested = threading.Event()
+        self._close_lock = threading.Lock()
+        self._close_complete = False
         self._closed = threading.Event()
         self._wake = threading.Event()
         self._window = None
@@ -1501,7 +1503,14 @@ class TunerDashboard:
             print(message)
             raise SystemExit(message) from exc
 
-        self.start_background()
+        try:
+            self.start_background()
+            self._run_window(webview)
+        finally:
+            # Setup can fail or the event loop can exit without firing closing.
+            self._on_closing()
+
+    def _run_window(self, webview):
         page = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "web", "index.html"
         )
@@ -1535,16 +1544,22 @@ class TunerDashboard:
         # Commit shutdown with the same lock that starts and tracks workers.
         self._close_requested.set()
         self._scan_cancel.set()
-        with self._lock:
-            self.running = False
-            self._signal_all_stops()
-            self._closed.set()
-            threads = list(self.threads)
-        self._wake.set()
-        # Tuner threads are daemons. Join them so a confirmed setpoint is written
-        # before the process exits. Each join uses the same budget as Stop.
-        for thread in threads:
-            thread.join(timeout=12)
+        # A concurrent exit from run() must wait for the same cleanup, not
+        # start another round of joins or return while a save is finishing.
+        with self._close_lock:
+            if self._close_complete:
+                return
+            with self._lock:
+                self.running = False
+                self._signal_all_stops()
+                self._closed.set()
+                threads = list(self.threads)
+            self._wake.set()
+            # Tuner threads are daemons. Join them so a confirmed setpoint is written
+            # before the process exits. Each join uses the same budget as Stop.
+            for thread in threads:
+                thread.join(timeout=12)
+            self._close_complete = True
 
     def start_background(self):
         """Load saved miners and poll them until the window closes."""

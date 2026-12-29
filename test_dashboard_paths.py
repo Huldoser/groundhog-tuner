@@ -172,6 +172,69 @@ class WindowTests(unittest.TestCase):
         webview.start.assert_called_once_with(app._on_ready)
         self.assertIs(app._window, window)
 
+    def test_window_exit_always_stops_and_joins_tuners_once(self):
+        for exit_path in ("return", "closing", "error", "interrupt"):
+            with self.subTest(exit_path=exit_path):
+                app = TunerDashboard()
+                worker = mock.Mock()
+                app.running = True
+                app.threads = [worker]
+                app.stop_event = threading.Event()
+                stop = threading.Event()
+                app._miner_stops = {"miner": stop}
+                webview = mock.MagicMock()
+                if exit_path == "closing":
+                    closing = webview.create_window.return_value.events.closing
+                    webview.start.side_effect = lambda ready, event=closing: (
+                        event.__iadd__.call_args.args[0]()
+                    )
+                with (
+                    mock.patch.dict(sys.modules, {"webview": webview}),
+                    mock.patch.object(app, "start_background"),
+                ):
+                    if exit_path in ("error", "interrupt"):
+                        error = (
+                            RuntimeError("window")
+                            if exit_path == "error"
+                            else KeyboardInterrupt()
+                        )
+                        webview.start.side_effect = error
+                        with self.assertRaises(type(error)) as raised:
+                            app.run()
+                        self.assertIs(raised.exception, error)
+                    else:
+                        app.run()
+                self.assertFalse(app.running)
+                self.assertTrue(app.stop_event.is_set())
+                self.assertTrue(stop.is_set())
+                self.assertTrue(app._close_requested.is_set())
+                self.assertTrue(app._scan_cancel.is_set())
+                self.assertTrue(app._closed.is_set())
+                self.assertTrue(app._wake.is_set())
+                worker.join.assert_called_once_with(timeout=12)
+
+    def test_failed_startup_stops_background_polling_before_propagating(self):
+        for stage in ("second thread", "create window"):
+            with self.subTest(stage=stage):
+                app = TunerDashboard()
+                error = RuntimeError(stage)
+                webview = mock.Mock()
+                webview.create_window.side_effect = error
+                with (
+                    mock.patch.dict(sys.modules, {"webview": webview}),
+                    mock.patch.object(app, "load_rows"),
+                    mock.patch("dashboard.threading.Thread") as thread,
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    if stage == "second thread":
+                        thread.return_value.start.side_effect = [None, error]
+                    app.run()
+                self.assertIs(raised.exception, error)
+                self.assertEqual(thread.return_value.start.call_count, 2)
+                self.assertEqual(webview.create_window.called, stage == "create window")
+                self.assertTrue(app._closed.is_set())
+                self.assertTrue(app._wake.is_set())
+
     def test_without_pywebview_the_app_says_what_to_install(self):
         app = TunerDashboard()
         with (
