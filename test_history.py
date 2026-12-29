@@ -201,6 +201,31 @@ class StoreTests(unittest.TestCase):
         history.record_event("a", "reset", ts=400, path=self.path)
         self.assertEqual(history.last_events("reset", self.path), {"a": 400})
 
+    def test_sample_queries_stream_complete_rows_in_time_and_address_order(self):
+        rows = [
+            _sample(100, ip="a", phase="start", name="First", vr_temp=None),
+            _sample(100, ip="b", power=None, settled=0),
+            _sample(700, ip="a", error_pct=0.75, hashrate=1024),
+        ]
+        history.record_samples(rows[::-1], self.path)
+
+        class StreamingCursor(sqlite3.Cursor):
+            def fetchall(self):
+                raise AssertionError("Buffered all raw rows before decoding")
+
+        class StreamingConnection(sqlite3.Connection):
+            def execute(self, query, *args):
+                return self.cursor(factory=StreamingCursor).execute(query, *args)
+
+        with (
+            closing(sqlite3.connect(self.path, factory=StreamingConnection)) as db,
+            mock.patch("history.sqlite3.connect", return_value=db),
+        ):
+            self.assertEqual(history.load_samples(path=self.path), rows)
+        self.assertEqual(
+            history.period_samples("all", 800, path=self.path, fleet={"a", "b"}), rows
+        )
+
     def test_since_reset_starts_each_miner_at_its_own_reset(self):
         history.record_samples(
             [_sample(100), _sample(100, ip="b"), _sample(900), _sample(900, ip="b")],
@@ -567,6 +592,82 @@ class SummaryTests(unittest.TestCase):
                     result = history.summarize(samples, "efficiency", ip=ip)
                     self.assertEqual(result["settled_count"], 1)
                     self.assertEqual(result["series"]["a"], [[700, 17.0]])
+
+    def test_chart_and_ranking_share_one_measurement_per_included_row(self):
+        samples = [
+            _sample(100, ip="a", power=20),
+            _sample(100, ip="b", power=10, good=500),
+            _sample(700, ip="a", power=15, settled=0),
+            _sample(700, ip="b", power=None),
+            _sample(1300, ip="a", power=30),
+        ]
+        for ip, expected_count, typical in [(None, 5, 20), ("a", 3, 25)]:
+            with (
+                self.subTest(ip=ip),
+                mock.patch.object(
+                    history, "metric_value", wraps=history.metric_value
+                ) as measure,
+            ):
+                result = history.summarize(samples, "efficiency", ip=ip)
+                self.assertEqual(result["typical"], typical)
+                self.assertEqual(result["best"]["ts"], 100)
+                self.assertEqual(
+                    result["series"]["a"], [[100, 20], [700, 15], [1300, 30]]
+                )
+                self.assertEqual(measure.call_count, expected_count)
+
+    def test_selected_miner_bounds_include_unsettled_rows_in_any_order(self):
+        rows = [_sample(700, settled=0), _sample(100), _sample(1300, ip="b")]
+        result = history.summarize(rows, "good_hashrate", ip="a")
+        self.assertEqual((result["first"], result["last"]), (100, 700))
+        self.assertEqual(result["best"]["ts"], 100)
+        self.assertEqual(result["series"], {"a": [[100, 1000], [700, 1000]]})
+
+    def test_point_helpers_keep_full_results_for_iterables(self):
+        samples = [_sample(700, good=910, settled=0), _sample(100)]
+        self.assertEqual(
+            history.miner_points(iter(samples), "good_hashrate"),
+            [
+                dict(samples[0], value=910, settled=False, miners=1),
+                dict(samples[1], value=1000, settled=True, miners=1),
+            ],
+        )
+        points = history.fleet_points(iter(samples), "good_hashrate", fleet={"a"})
+        self.assertEqual([point["ts"] for point in points], [100, 700])
+        self.assertEqual([point["value"] for point in points], [1000, 910])
+        self.assertEqual([point["asic_temp"] for point in points], [64, 64])
+        self.assertFalse(points[1]["settled"])
+        self.assertEqual(
+            history.summarize(iter(samples), "good_hashrate", fleet={"a"}),
+            history.summarize(samples, "good_hashrate", fleet={"a"}),
+        )
+
+    def test_fleet_summary_only_averages_conditions_for_the_first_best_round(self):
+        inspected = []
+
+        class Reading(dict):
+            def get(self, key, default=None):
+                if key == "asic_temp":
+                    inspected.append(self["ts"])
+                return super().get(key, default)
+
+        samples = [
+            Reading(_sample(1300, good=1100)),
+            Reading(_sample(1300, ip="b", good=900)),
+            Reading(_sample(100, good=800)),
+            Reading(_sample(100, ip="b", good=800)),
+            Reading(_sample(700, asic_temp=52, voltage=None)),
+            Reading(_sample(700, ip="b", asic_temp=62, voltage=1110)),
+            Reading(_sample(1900, good=3500)),
+        ]
+        summary = history.summarize(samples, "good_hashrate")
+        self.assertEqual(summary["sample_count"], 4)
+        self.assertEqual(summary["settled_count"], 3)
+        self.assertEqual(summary["typical"], 2000)
+        self.assertEqual(summary["best"]["ts"], 700)
+        self.assertEqual(summary["best"]["asic_temp"], 57)
+        self.assertEqual(summary["best"]["voltage"], 1110)
+        self.assertEqual(inspected, [700, 700])
 
     def test_long_series_are_averaged_down(self):
         start = self._hour(1, 0)

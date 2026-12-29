@@ -245,6 +245,11 @@ def last_events(kind, path=None):
     return {row["ip"]: int(row["ts"]) for row in rows}
 
 
+def _sample_row(_cursor, row):
+    """Decode the explicit sample projection without a name lookup per column."""
+    return dict(zip(SAMPLE_COLUMNS, row, strict=True))
+
+
 def load_samples(since=None, path=None, ip=None):
     """Samples at or after `since`, oldest first, for one miner or all.
 
@@ -266,7 +271,8 @@ def load_samples(since=None, path=None, ip=None):
         query += " WHERE " + " AND ".join(clauses)
     query += " ORDER BY ts, ip"
     with _connect(path) as connection:
-        return [dict(row) for row in connection.execute(query, params).fetchall()]
+        connection.row_factory = _sample_row
+        return list(connection.execute(query, params))
 
 
 class HistoryRecorder:
@@ -341,16 +347,20 @@ def _mean(values):
     return sum(kept) / len(kept) if kept else None
 
 
-def fleet_points(samples, metric, fleet=None):
+def _fleet_rounds(samples, readings, metric, fleet):
     """Rank only complete rounds; the recorder gives every row in a poll one ts."""
     if fleet is None:
         fleet = {sample["ip"] for sample in samples}
     rounds = {}
-    for sample in samples:
-        rounds.setdefault(int(sample["ts"]), []).append(sample)
-    points = []
-    for ts, group in sorted(rounds.items()):
-        values = [metric_value(item, metric) for item in group]
+    for sample, reading in zip(samples, readings, strict=True):
+        ts = int(sample["ts"])
+        if ts not in rounds:
+            rounds[ts] = ([], [])
+        group, values = rounds[ts]
+        group.append(sample)
+        values.append(reading)
+    for ts in sorted(rounds):
+        group, values = rounds[ts]
         if None in values or {item["ip"] for item in group} != fleet:
             value = None
         elif metric == "efficiency":
@@ -362,17 +372,31 @@ def fleet_points(samples, metric, fleet=None):
             value = _positive(_mean(values))
         else:
             value = _positive(sum(values))
-        point = {
+        settled = value is not None and all(item.get("settled") for item in group)
+        yield ts, value, settled, group
+
+
+def _fleet_conditions(group):
+    return {
+        key: _mean(_positive(item.get(key)) for item in group)
+        for key in ("asic_temp", "frequency", "voltage")
+    }
+
+
+def fleet_points(samples, metric, fleet=None):
+    """Return the complete point data for each poll, including conditions."""
+    samples = list(samples)
+    readings = [metric_value(item, metric) for item in samples]
+    return [
+        {
             "ts": ts,
             "value": value,
-            "settled": value is not None and all(item.get("settled") for item in group),
-            "asic_temp": _mean(_positive(item.get("asic_temp")) for item in group),
-            "frequency": _mean(_positive(item.get("frequency")) for item in group),
-            "voltage": _mean(_positive(item.get("voltage")) for item in group),
+            "settled": settled,
+            **_fleet_conditions(group),
             "miners": len(group),
         }
-        points.append(point)
-    return points
+        for ts, value, settled, group in _fleet_rounds(samples, readings, metric, fleet)
+    ]
 
 
 def miner_points(samples, metric):
@@ -384,6 +408,11 @@ def miner_points(samples, metric):
         point["miners"] = 1
         points.append(point)
     return points
+
+
+def _miner_rounds(samples, readings):
+    for sample, reading in zip(samples, readings, strict=True):
+        yield int(sample["ts"]), reading, bool(sample.get("settled")), [sample]
 
 
 def _better(value, other, higher_is_better):
@@ -424,54 +453,55 @@ def summarize(samples, metric, ip=None, *, fleet=None):
     higher = meta["higher_is_better"]
     if ip:
         samples = [sample for sample in samples if sample["ip"] == ip]
-        points = miner_points(samples, metric)
-    else:
-        points = fleet_points(samples, metric, fleet)
-    settled = [
-        point for point in points if point["settled"] and point["value"] is not None
-    ]
-    first = min((int(sample["ts"]) for sample in samples), default=None)
-    last = max((int(sample["ts"]) for sample in samples), default=None)
+    elif not isinstance(samples, (list, tuple)):
+        # The chart and ranking must see the same rows, even for a cursor.
+        samples = list(samples)
+    readings = [metric_value(sample, metric) for sample in samples]
+    rounds = (
+        _miner_rounds(samples, readings)
+        if ip
+        else _fleet_rounds(samples, readings, metric, fleet)
+    )
+    count = 0
+    first = last = best = None
+    values = []
+    for ts, value, settled, group in rounds:
+        count += 1
+        if first is None or ts < first:
+            first = ts
+        if last is None or ts > last:
+            last = ts
+        if not settled or value is None:
+            continue
+        values.append(value)
+        if best is None or _better(value, best["value"], higher):
+            best = {"ts": ts, "value": value, "ip": ip or None}
+            best_group = group
+
+    # Only the winning round needs temperatures and clock settings.
+    if best is not None:
+        if ip:
+            for key in ("asic_temp", "frequency", "voltage"):
+                best[key] = best_group[0].get(key)
+        else:
+            best.update(_fleet_conditions(best_group))
+
+    # Reuse individual readings, including partial and unsettled rounds.
+    by_ip = {ip: []} if ip else {}
+    for sample, reading in zip(samples, readings, strict=True):
+        by_ip.setdefault(sample["ip"], []).append((sample["ts"], reading))
     span = (last - first) if first is not None else 0
-
-    series = {}
-    by_ip = {}
-    for sample in samples:
-        by_ip.setdefault(sample["ip"], []).append(
-            (sample["ts"], metric_value(sample, metric))
-        )
-    if ip:
-        series[ip] = _downsample(by_ip.get(ip, []), span)
-    else:
-        for miner_ip, rows in by_ip.items():
-            series[miner_ip] = _downsample(rows, span)
-
-    best = None
-    for point in settled:
-        if best is None or _better(point["value"], best["value"], higher):
-            best = point
-    values = [point["value"] for point in settled]
+    series = {address: _downsample(rows, span) for address, rows in by_ip.items()}
 
     return {
         "metric": metric,
         "meta": dict(meta),
         "first": first,
         "last": last,
-        "sample_count": len(points),
-        "settled_count": len(settled),
-        "hours": len(points) * SAMPLE_SECONDS / 3600,
-        "best": (
-            None
-            if best is None
-            else {
-                "value": best["value"],
-                "ip": best.get("ip") if ip else None,
-                "ts": int(best["ts"]),
-                "asic_temp": best.get("asic_temp"),
-                "frequency": best.get("frequency"),
-                "voltage": best.get("voltage"),
-            }
-        ),
+        "sample_count": count,
+        "settled_count": len(values),
+        "hours": count * SAMPLE_SECONDS / 3600,
+        "best": best,
         "typical": statistics.median(values) if values else None,
         "series": series,
     }
@@ -577,11 +607,13 @@ def period_samples(
         return []
     query = f"SELECT {', '.join(SAMPLE_COLUMNS)} FROM samples WHERE ip = ? AND ts >= ?"
     with _connect(path) as connection:
+        connection.row_factory = _sample_row
         samples = [
-            dict(row)
+            row
             for address in fleet
             for row in connection.execute(
                 query, (address, starts.get(address, since or 0))
             )
         ]
-    return sorted(samples, key=lambda row: (row["ts"], row["ip"]))
+    samples.sort(key=lambda row: (row["ts"], row["ip"]))
+    return samples
