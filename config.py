@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import threading
+from uuid import uuid4
 
 import requests
 
@@ -557,7 +558,9 @@ def _write_config(config):
 def miner_address_token(ip):
     """Identity of a present address, retired when a write removes it."""
     with _config_lock:
-        return _miner_address_tokens.setdefault(ip, object())
+        if ip not in _miner_address_tokens:
+            _miner_address_tokens[ip] = uuid4().hex
+        return _miner_address_tokens[ip]
 
 
 def new_miner_mode(board, config=None, mode=None):
@@ -681,20 +684,39 @@ def add_miner(miner_type, ip, nickname=""):
     print(f"Added new miner: ({miner_type}) at {ip} with nickname '{nickname}'")
 
 
-def remove_miner(ip):
-    """Removes a miner from the config by IP address."""
+def unique_miner_addresses(miners):
+    """Can a manual command identify each saved row by its address?"""
+    if not isinstance(miners, list):
+        return False
+    addresses = set()
+    for miner in miners:
+        ip = miner.get("ip") if isinstance(miner, dict) else None
+        if not isinstance(ip, str) or not ip.strip() or ip in addresses:
+            return False
+        addresses.add(ip)
+    return True
+
+
+def remove_miner(ip, *, matches=None):
+    """Return True on save, False on refusal, None for a missing or changed row.
+
+    Check the displayed row against the same settings we are about to save.
+    """
 
     def mutate(config):
         miners = config.get("miners", [])
-        kept = [miner for miner in miners if miner["ip"] != ip]
-        if len(kept) == len(miners):
+        if not unique_miner_addresses(miners):
+            return False
+        selected = [miner for miner in miners if miner["ip"] == ip]
+        if matches is not None and (not selected or not matches(selected[0])):
+            return False
+        if not selected:
             print(f"Error: Miner with IP {ip} not found.")
             return False
-        config["miners"] = kept
+        config["miners"] = [miner for miner in miners if miner["ip"] != ip]
 
-    if modify_config(mutate) is None:
-        return
-    print(f"Removed miner with IP: {ip}")
+    saved = modify_config(mutate)
+    return None if saved is None else bool(saved)
 
 
 def update_miner(ip, new_settings):

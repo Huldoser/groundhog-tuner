@@ -552,6 +552,7 @@ td.phase {
 }
 
 .modal.front { z-index: 30; }
+#notice { z-index: 50; }
 .modal[hidden] { display: none; }
 
 .backdrop {

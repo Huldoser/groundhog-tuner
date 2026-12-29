@@ -187,6 +187,8 @@ After setup, **Scan Network** finds the miners on your subnet. To check just one
 
 If a miner changes IP, right-click its row and choose **Edit Miner Settings**. The app checks the board at the new address. If a scan or another edit has already added that address, the change won't be saved. If you're switching boards, pause tuning first. The saved limits carry over, so review them before resuming. A different experimental board version needs confirmation on the next Start.
 
+If the saved address changes or the miner is removed while an edit or confirmation is open, the app won't apply the action to a replacement at the old address. Select the miner again to edit, restart, reset or delete it. If the list changes while **Restart All Miners** or **Reset All to Baseline** is open, review the updated list and confirm again.
+
 ### Monitor or tune
 
 Opening the dashboard starts **read-only monitoring**. It reports an overheat trip without clearing it. **Start Autotuner** lets the tuner adjust and recover selected miners. **Pause tuning** stops further adjustments but leaves the current clocks and fan settings in place. Restart and Reset to Baseline are separate commands.

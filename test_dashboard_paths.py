@@ -1137,7 +1137,11 @@ class BackgroundActionTests(unittest.TestCase):
                 mock.patch.object(dashboard, target, return_value=expected) as work,
             ):
                 app = TunerDashboard()
-                action = getattr(DashboardApi(app), method)
+                app.load_rows()
+                api = DashboardApi(app)
+                action = getattr(api, method)
+                if method != "start_scan":
+                    args = ([api.get_snapshot()["miners"][0]["row_id"]],)
                 with mock.patch.object(
                     threading.Thread, "start", side_effect=RuntimeError("refused")
                 ):
@@ -1145,9 +1149,11 @@ class BackgroundActionTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertIn("Could not start", result["message"])
                 self.assertEqual(result["notice"]["level"], "error")
-                self.assertEqual([entry["level"] for entry in app._log], ["error"])
                 work.assert_not_called()
                 snapshot = app.get_snapshot(0)
+                self.assertEqual(
+                    [entry["level"] for entry in snapshot["log"]], ["success", "error"]
+                )
                 controls = snapshot["controls"]
                 self.assertEqual(controls["status"], "idle")
                 self.assertTrue(controls["reset_enabled"])
@@ -1164,6 +1170,7 @@ class BackgroundActionTests(unittest.TestCase):
             ("reset_baseline", (), "reset_miners_to_baseline"),
             ("restart_all_miners", (), "restart_miners"),
             ("reset_miner_baseline", (ip,), "reset_miners_to_baseline"),
+            ("restart_miner", (ip,), "restart_bitaxe"),
         ):
             with (
                 self.subTest(method=method),
@@ -1171,7 +1178,13 @@ class BackgroundActionTests(unittest.TestCase):
                 mock.patch.object(dashboard, worker, return_value=0) as work,
             ):
                 app = TunerDashboard()
-                action = getattr(DashboardApi(app), method)
+                app.load_rows()
+                api = DashboardApi(app)
+                action = getattr(api, method)
+                row_id = api.get_snapshot()["miners"][0]["row_id"]
+                args = (*args, row_id) if args else ([row_id],)
+                if method == "restart_miner":
+                    work.return_value = "Restarting"
                 with (
                     mock.patch.object(
                         config,
@@ -1376,6 +1389,271 @@ class ScanTests(unittest.TestCase):
             mock.patch.object(app, "load_rows"),
         ):
             self.assertTrue(app.start_scan("10.0.0.1", "10.0.0.2")["ok"])
+
+
+class RowActionTests(unittest.TestCase):
+    def test_a_replacement_gets_a_new_identity_and_no_previous_readings(self):
+        ip, peer = "192.0.2.1", "192.0.2.2"
+        with temp_config([_gamma(ip), _gamma(peer, "Bravo")]):
+            app = TunerDashboard()
+            app.load_rows()
+            original = app.get_snapshot()["miners"][0]
+            app._rows[0]["freq"] = "700"
+            config.update_miner(peer, {"nickname": "Peer"})
+            app.load_rows()
+            kept = app.get_snapshot()["miners"][0]
+            self.assertEqual(kept["freq"], "700")
+            saved = config.load_config()
+            config.remove_miner(ip)
+            config.save_config(saved)
+            app.load_rows()
+            replaced = app.get_snapshot()["miners"][0]
+            self.assertEqual(replaced["freq"], original["freq"])
+            self.assertIsInstance(original["row_id"], str)
+            self.assertEqual(kept["row_id"], original["row_id"])
+            self.assertNotEqual(replaced["row_id"], original["row_id"])
+            self.assertNotIn("row_id", config.get_miner_defaults(ip))
+
+    def test_page_edit_requires_the_displayed_miner_before_probing(self):
+        ip, peer, destination = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        with temp_config([_gamma(ip), _gamma(peer, "Bravo")]):
+            app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            original = api.get_snapshot()["miners"][0]["row_id"]
+            saved = config.load_config()
+            config.remove_miner(ip)
+            config.save_config(saved)
+            stop = app._miner_stops[ip] = threading.Event()
+            with mock.patch(
+                "dashboard.get_system_info", return_value=GAMMA_INFO
+            ) as probe:
+                result = api.edit_miner(ip, "Old form", destination)
+                self.assertFalse(result["ok"])
+                for value in (original, True, ""):
+                    reply = api.edit_miner(ip, "Old form", destination, "", value)
+                    self.assertFalse(reply["ok"])
+                    self.assertIn("changed", reply["message"])
+                probe.assert_not_called()
+                self.assertFalse(stop.is_set())
+                self.assertEqual(config.load_config(), saved)
+                app.load_rows()
+                fresh = api.get_snapshot()["miners"][0]["row_id"]
+                config.update_miner(peer, {"nickname": "Peer"})
+                self.assertTrue(
+                    api.edit_miner(ip, "Moved", destination, "", fresh)["ok"]
+                )
+                probe.assert_called_once_with(destination)
+                self.assertTrue(stop.is_set())
+                self.assertEqual(
+                    config.get_miner_defaults(destination)["nickname"], "Moved"
+                )
+
+    def test_fleet_commands_cannot_add_or_replace_a_confirmed_target(self):
+        ip, peer = "192.0.2.1", "192.0.2.2"
+        with (
+            temp_config([_gamma(ip)]),
+            mock.patch("dashboard.threading.Thread", _InlineThread),
+            mock.patch("dashboard.restart_miners", return_value=0) as restart,
+            mock.patch("dashboard.reset_miners_to_baseline", return_value=0) as reset,
+        ):
+            app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            actions = (api.restart_all_miners, api.reset_baseline)
+            for action in actions:
+                with self.subTest(method=action.__name__, case="unscoped"):
+                    self.assertFalse(action()["ok"])
+            before = [row["row_id"] for row in api.get_snapshot()["miners"]]
+            saved = config.load_config()
+            saved["miners"].append(_gamma(peer, "Bravo"))
+            config.save_config(saved)
+            for action in actions:
+                self.assertFalse(action(before)["ok"])
+            app.load_rows()
+            both = [row["row_id"] for row in api.get_snapshot()["miners"]]
+            config.update_miner(peer, {"board": "402"})
+            for action in actions:
+                self.assertFalse(action(both)["ok"])
+            for invalid in (None, [_gamma(ip)] * 2, [None], [{}], [{"ip": " "}]):
+                with mock.patch("dashboard.get_miners", return_value=invalid):
+                    for action in actions:
+                        self.assertFalse(action(before * 2)["ok"])
+            restart.assert_not_called()
+            reset.assert_not_called()
+            app.load_rows()
+            fresh = [row["row_id"] for row in api.get_snapshot()["miners"]]
+            config.update_miner(ip, {"nickname": "Renamed"})
+            for action in actions:
+                self.assertTrue(action(fresh)["ok"])
+            for work in (restart, reset):
+                work.assert_called_once()
+                self.assertEqual(work.call_args.args[0], config.get_miners())
+
+    def test_restart_and_reset_require_the_confirmed_miner(self):
+        ip, peer = "192.0.2.1", "192.0.2.2"
+        with (
+            temp_config([_gamma(ip), _gamma(peer, "Bravo")]),
+            mock.patch(
+                "dashboard.restart_bitaxe", return_value="Restarting"
+            ) as restart,
+            mock.patch("dashboard.reset_miners_to_baseline", return_value=0) as reset,
+        ):
+            app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            original, other = [r["row_id"] for r in api.get_snapshot()["miners"]]
+            saved = config.load_config()
+            with mock.patch.object(app, "_note_fresh_start") as mark:
+                for action in (api.restart_miner, api.reset_miner_baseline):
+                    with self.subTest(action=action.__name__, case="missing ID"):
+                        self.assertFalse(action(ip)["ok"])
+                config.remove_miner(ip)
+                for action in (api.restart_miner, api.reset_miner_baseline):
+                    with self.subTest(action=action.__name__, case="removed"):
+                        self.assertFalse(action(ip, original)["ok"])
+                config.save_config(saved)
+                app.load_rows()
+                fresh = api.get_snapshot()["miners"][0]["row_id"]
+                for action in (api.restart_miner, api.reset_miner_baseline):
+                    with self.subTest(action=action.__name__, case="replaced"):
+                        for value in (original, other, True, ""):
+                            reply = action(ip, value)
+                            self.assertFalse(reply["ok"])
+                            self.assertIn("changed", reply["notice"]["message"])
+                        with mock.patch(
+                            "dashboard.get_miners", side_effect=PermissionError
+                        ):
+                            reply = action(ip, fresh)
+                            self.assertFalse(reply["ok"])
+                            self.assertIn("saved miner list", reply["message"])
+                restart.assert_not_called()
+                reset.assert_not_called()
+                mark.assert_not_called()
+            config.update_miner(peer, {"nickname": "Peer"})
+            self.assertTrue(api.restart_miner(ip, fresh)["ok"])
+            restart.assert_called_once_with(ip)
+            self.assertTrue(api.reset_miner_baseline(ip, fresh)["ok"])
+            reset.assert_called_once()
+            self.assertEqual(reset.call_args.args[0], [saved["miners"][0]])
+
+    def test_restart_and_reset_reject_an_ambiguous_saved_address(self):
+        ip = "192.0.2.1"
+        with (
+            temp_config([_gamma(ip)]),
+            mock.patch("dashboard.restart_bitaxe") as restart,
+            mock.patch("dashboard.reset_miners_to_baseline") as reset,
+        ):
+            app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            displayed = api.get_snapshot()["miners"][0]["row_id"]
+            with mock.patch("dashboard.get_miners", return_value=[_gamma(ip)] * 2):
+                self.assertFalse(api.restart_miner(ip, displayed)["ok"])
+                self.assertFalse(api.reset_miner_baseline(ip, displayed)["ok"])
+            restart.assert_not_called()
+            reset.assert_not_called()
+
+    def test_row_commands_reject_an_ambiguous_or_damaged_list(self):
+        ip = "192.0.2.1"
+        for peer in (_gamma(ip, "Duplicate"), None, {}):
+            with (
+                self.subTest(peer=peer),
+                temp_config([_gamma(ip)]),
+                mock.patch("dashboard.restart_bitaxe") as restart,
+                mock.patch("dashboard.reset_miners_to_baseline") as reset,
+            ):
+                app = TunerDashboard()
+                app.load_rows()
+                api = DashboardApi(app)
+                row_id = api.get_snapshot()["miners"][0]["row_id"]
+                stop = app._miner_stops[ip] = threading.Event()
+                original = config.load_config()
+                damaged = dict(original, miners=[_gamma(ip), peer])
+                config.save_config(damaged)
+                for action, args in (
+                    (api.restart_miner, (ip, row_id)),
+                    (api.reset_miner_baseline, (ip, row_id)),
+                    (api.edit_miner, (ip, "Edited", ip, "", row_id)),
+                    (api.remove_miner_address, (ip, row_id)),
+                ):
+                    with self.subTest(action=action.__name__):
+                        self.assertFalse(action(*args)["ok"])
+                        self.assertEqual(config.load_config(), damaged)
+                        self.assertFalse(stop.is_set())
+                restart.assert_not_called()
+                reset.assert_not_called()
+                config.save_config(original)
+                self.assertTrue(api.edit_miner(ip, "Edited", ip, "", row_id)["ok"])
+
+    def test_delete_after_removal_does_not_need_console_output(self):
+        ip = "192.0.2.1"
+        with temp_config([_gamma(ip)]):
+            app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            displayed = api.get_snapshot()["miners"][0]["row_id"]
+            stop = app._miner_stops[ip] = threading.Event()
+            config.remove_miner(ip)
+            with mock.patch("builtins.print", side_effect=BrokenPipeError):
+                reply = api.remove_miner_address(ip, displayed)
+            self.assertFalse(reply["ok"])
+            self.assertIn("not found", reply["message"])
+            self.assertFalse(stop.is_set())
+
+    def test_delete_needs_the_confirmed_row_and_a_successful_save(self):
+        ip, peer = "192.0.2.1", "192.0.2.2"
+        with temp_config([_gamma(ip), _gamma(peer, "Bravo")]):
+            app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            original, other = [r["row_id"] for r in api.get_snapshot()["miners"]]
+            saved = config.load_config()
+            config.remove_miner(ip)
+            config.save_config(saved)
+            app.load_rows()
+            fresh = api.get_snapshot()["miners"][0]["row_id"]
+            stop = app._miner_stops[ip] = threading.Event()
+            self.assertFalse(api.remove_miner_address(ip)["ok"])
+            for row_id in (original, other, True, ""):
+                reply = api.remove_miner_address(ip, row_id)
+                self.assertFalse(reply["ok"])
+                self.assertIn("changed", reply["message"])
+            with mock.patch("config.save_config", return_value=False):
+                reply = api.remove_miner_address(ip, fresh)
+                self.assertFalse(reply["ok"])
+                self.assertIn("config.json", reply["message"])
+            with mock.patch("config.os.replace", side_effect=PermissionError):
+                reply = api.remove_miner_address(ip, fresh)
+                self.assertFalse(reply["ok"])
+                self.assertIn("config.json", reply["message"])
+            self.assertFalse(stop.is_set())
+            self.assertEqual(config.load_config(), saved)
+            self.assertEqual(
+                [r["ip"] for r in api.get_snapshot()["miners"]], [ip, peer]
+            )
+            config.update_miner(peer, {"nickname": "Peer"})
+            with mock.patch("builtins.print", side_effect=BrokenPipeError):
+                self.assertTrue(api.remove_miner_address(ip, fresh)["ok"])
+            self.assertTrue(stop.is_set())
+            self.assertEqual([r["ip"] for r in api.get_snapshot()["miners"]], [peer])
+            self.assertEqual([m["nickname"] for m in config.get_miners()], ["Peer"])
+
+    def test_board_replacement_discards_the_old_miner_state(self):
+        ip = "192.0.2.1"
+        with temp_config([_gamma(ip)]):
+            app = TunerDashboard()
+            app.load_rows()
+            original = app.get_snapshot()["miners"][0]
+            app._alerts[ip] = "offline"
+            app._misses[ip] = 2
+            config.update_miner(ip, {"board": "403"})
+            app.load_rows()
+            self.assertNotIn(ip, app._alerts)
+            self.assertNotIn(ip, app._misses)
+            replaced = app.get_snapshot()["miners"][0]
+            self.assertEqual(replaced["board_version"], "403")
+            self.assertNotEqual(replaced["row_id"], original["row_id"])
 
 
 class MinerEditTests(unittest.TestCase):
@@ -1624,6 +1902,8 @@ class MinerEditTests(unittest.TestCase):
         for operation in ("dashboard.get_miners", "config.os.replace"):
             with self.subTest(operation=operation), temp_config([_gamma(old)]):
                 app = TunerDashboard()
+                app.load_rows()
+                row_id = app.get_snapshot()["miners"][0]["row_id"]
                 stop = app._miner_stops[old] = threading.Event()
                 before = config.load_config()
                 with (
@@ -1631,7 +1911,9 @@ class MinerEditTests(unittest.TestCase):
                     mock.patch(operation, side_effect=PermissionError("file in use")),
                     mock.patch.object(app, "_start_miners_if_running") as start,
                 ):
-                    result = DashboardApi(app).edit_miner(old, "New", "192.0.2.2")
+                    result = DashboardApi(app).edit_miner(
+                        old, "New", "192.0.2.2", None, row_id
+                    )
                 self.assertFalse(result["ok"])
                 self.assertIn("config.json", result["message"])
                 self.assertEqual(config.load_config(), before)
@@ -1655,8 +1937,11 @@ class RestartTests(unittest.TestCase):
     def test_restart_needs_a_selection_and_reports_success(self):
         app = TunerDashboard()
         self.assertEqual(app.restart_miner("")["notice"]["title"], "No Selection")
-        with mock.patch(
-            "dashboard.restart_bitaxe", return_value="10.0.0.8 -> Restarting"
+        with (
+            temp_config([_gamma()]),
+            mock.patch(
+                "dashboard.restart_bitaxe", return_value="10.0.0.8 -> Restarting"
+            ),
         ):
             result = app.restart_miner("10.0.0.8")
         self.assertTrue(result["ok"])
@@ -1909,14 +2194,16 @@ class PageApiTests(unittest.TestCase):
         calls = {
             "start_autotuner": (True,),
             "stop_autotuner": (),
-            "reset_baseline": (),
+            "reset_baseline": (["row-a"],),
+            "restart_all_miners": (["row-a"],),
             "get_setup_state": (),
             "complete_setup": ({"a": 1},),
             "start_scan": ("10.0.0.1", "10.0.0.2"),
             "cancel_scan": (),
-            "remove_miner_address": ("10.0.0.8",),
-            "edit_miner": ("10.0.0.8", "A", "10.0.0.8", "2026-10-01"),
-            "restart_miner": ("10.0.0.8",),
+            "remove_miner_address": ("10.0.0.8", "row-a"),
+            "edit_miner": ("10.0.0.8", "A", "10.0.0.8", "2026-10-01", "row-a"),
+            "restart_miner": ("10.0.0.8", "row-a"),
+            "reset_miner_baseline": ("10.0.0.8", "row-a"),
             "get_global_settings": (),
             "save_global_settings": ({"x": 1},),
             "get_autotuner_settings": (),

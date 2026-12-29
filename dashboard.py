@@ -81,6 +81,7 @@ from config import (
     modify_config,
     new_miner_mode,
     remove_miner,
+    unique_miner_addresses,
     update_miner,
 )
 from desktop import APP_NAME, format_local_time, notify, snap_fullscreen_window
@@ -1302,6 +1303,43 @@ def row_state_tag(phase, asic_text, error_text, max_temp, max_error):
     return "idle"
 
 
+# Only direct Python calls can target the current row without a displayed ID.
+_CURRENT_ROW = object()
+
+
+def _row_id(ip, board):
+    """Process-local identity for actions on a displayed address and board."""
+    return f"{miner_address_token(ip)}:{board.version}"
+
+
+def _matches_row(miner, row_id):
+    """Compare under the config lock that supplied the saved miner."""
+    return row_id is _CURRENT_ROW or row_id == _row_id(
+        miner["ip"], board_for_record(miner)
+    )
+
+
+def _confirmed_fleet(row_ids):
+    """Read the exact fleet the page confirmed, or None for an expired prompt."""
+    with _config_lock:
+        miners = get_miners()
+        if not unique_miner_addresses(miners):
+            return None
+        if row_ids is not _CURRENT_ROW and row_ids != [
+            _row_id(m["ip"], board_for_record(m)) for m in miners
+        ]:
+            return None
+        return miners
+
+
+def _fleet_changed():
+    return _fail(
+        "The saved miner list changed. Review the miners and try again.",
+        "Miners Changed",
+        "warning",
+    )
+
+
 def blank_miner_row(nickname, ip):
     """One table row before the first live reading arrives."""
     return {
@@ -1519,31 +1557,29 @@ class TunerDashboard:
 
     def load_rows(self):
         """Replace the table with the miners saved in config.json."""
-        saved = [
-            (
-                miner["ip"],
-                miner.get("nickname") or f"Miner-{miner['ip']}",
-                str(miner.get("repasted_on") or ""),
-                board_for_record(miner),
-                modes.mode_for_record(miner, board_for_record(miner)),
-            )
-            for miner in get_miners()
-        ]
-        with self._lock:
-            # Keep the last reading for a miner that is still saved, so a scan
-            # or an edit does not blank the table until the next refresh.
+        # Read each identity with its settings. A later poll must not lend a
+        # replacement's identity to a row already displayed in the window.
+        with self._lock, _config_lock:
             current = {row["ip"]: row for row in self._rows}
             rows = []
-            for ip, nickname, repasted_on, board, mode in saved:
+            for miner in get_miners():
+                ip = miner["ip"]
+                nickname = miner.get("nickname") or f"Miner-{ip}"
+                board = board_for_record(miner)
+                row_id = _row_id(ip, board)
                 row = current.get(ip)
+                if row is not None and row.get("row_id") != row_id:
+                    self._drop_miner_runtime_locked(ip)
+                    row = None
                 if row is None:
                     row = blank_miner_row(nickname, ip)
+                    row["row_id"] = row_id
                 else:
                     row["name"] = nickname
-                row["repasted_on"] = repasted_on
+                row["repasted_on"] = str(miner.get("repasted_on") or "")
                 row["board"] = board.name
                 row["board_version"] = board.version
-                row["mode"] = mode.name
+                row["mode"] = modes.mode_for_record(miner, board).name
                 row["stock"] = stock_text(board)
                 rows.append(row)
             self._rows = rows
@@ -2011,7 +2047,7 @@ class TunerDashboard:
         self._append_activity(message, "error")
         return _fail(message)
 
-    def reset_baseline(self):
+    def reset_baseline(self, row_ids=_CURRENT_ROW):
         """Write factory clocks to every saved miner and forget the learned setpoint."""
         with self._lock:
             if self._baseline_reset_running:
@@ -2051,7 +2087,7 @@ class TunerDashboard:
             )
 
         try:
-            miners = list(get_miners())
+            miners = _confirmed_fleet(row_ids)
         except OSError:
             with self._lock:
                 self._baseline_reset_running = False
@@ -2059,6 +2095,8 @@ class TunerDashboard:
         if not miners:
             with self._lock:
                 self._baseline_reset_running = False
+            if miners is None:
+                return _fleet_changed()
             return _fail(
                 "Please add a miner first before resetting to baseline.",
                 "No Miners Found",
@@ -2111,7 +2149,29 @@ class TunerDashboard:
             ),
         }
 
-    def reset_miner_baseline(self, ip):
+    def _manual_target(self, ip, row_id, action):
+        """Resolve a confirmed restart or reset against the same saved row."""
+        try:
+            with _config_lock:
+                miners = get_miners()
+                if not unique_miner_addresses(miners):
+                    return None, _fleet_changed()
+                miner = next((m for m in miners if m["ip"] == ip), None)
+                if miner is None:
+                    return None, _fail(
+                        f"{ip} is not a saved miner.", "Miner Not Found", "warning"
+                    )
+                if not _matches_row(miner, row_id):
+                    return None, _fail(
+                        f"Miner {ip} changed. Select the miner again and retry.",
+                        "Miner Changed",
+                        "warning",
+                    )
+                return miner, None
+        except OSError:
+            return None, self._launch_failed(action, roster_unreadable=True)
+
+    def reset_miner_baseline(self, ip, row_id=_CURRENT_ROW):
         """Write factory clocks to one miner and forget its learned setpoint.
 
         The page confirms before it calls this.
@@ -2162,14 +2222,9 @@ class TunerDashboard:
         try:
             # Reserve the roster before reading the target, not after: an edit
             # or deletion could otherwise redirect the reset to a stale address.
-            try:
-                miner = next((row for row in get_miners() if row.get("ip") == ip), None)
-            except OSError:
-                return self._launch_failed("the baseline reset", roster_unreadable=True)
-            if miner is None:
-                return _fail(
-                    f"{ip} is not a saved miner.", "Miner Not Found", "warning"
-                )
+            miner, error = self._manual_target(ip, row_id, "the baseline reset")
+            if error:
+                return error
             stock = stock_text(board_for_record(miner))
             self.log_message(f"Resetting {ip} to {stock}.", "info")
             failed = self._reset_and_mark([miner])
@@ -2321,7 +2376,7 @@ class TunerDashboard:
             **summary,
         }
 
-    def restart_all_miners(self):
+    def restart_all_miners(self, row_ids=_CURRENT_ROW):
         """Restart every saved miner. The page confirms before it calls this."""
         with self._lock:
             self._reap_threads_locked()
@@ -2360,7 +2415,7 @@ class TunerDashboard:
             )
 
         try:
-            miners = list(get_miners())
+            miners = _confirmed_fleet(row_ids)
         except OSError:
             with self._lock:
                 self._restart_running = False
@@ -2370,6 +2425,8 @@ class TunerDashboard:
         if not miners:
             with self._lock:
                 self._restart_running = False
+            if miners is None:
+                return _fleet_changed()
             return _fail(
                 "Please add a miner first before restarting all miners.",
                 "No Miners Found",
@@ -2490,7 +2547,7 @@ class TunerDashboard:
                 self._scan["message"] = "Stopping scan..."
         return {"ok": True, "running": True}
 
-    def remove_miner_address(self, ip):
+    def remove_miner_address(self, ip, row_id=_CURRENT_ROW):
         """Drop one miner from the table and from config.json."""
         ip = str(ip or "").strip()
         if not ip:
@@ -2498,17 +2555,29 @@ class TunerDashboard:
         with self._worker_change() as blocked:
             if blocked:
                 return blocked
-            if not any(miner["ip"] == ip for miner in get_miners()):
-                return _fail(f"Miner with IP {ip} was not found.")
-            self._signal_miner_stop(ip)
-            remove_miner(ip)
-            with self._lock:
-                self._rows = [row for row in self._rows if row["ip"] != ip]
-                self._drop_miner_runtime_locked(ip)
+            # Signal before readers see the removal, but not on a failed save.
+            try:
+                with self._lock, _config_lock:
+                    saved = remove_miner(ip, matches=lambda m: _matches_row(m, row_id))
+                    if saved is None:
+                        return _fail(
+                            f"Miner {ip} was not found or changed. Select it again."
+                        )
+                    if not saved:
+                        return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged")
+                    self._signal_miner_stop(ip)
+                    self._rows = [row for row in self._rows if row["ip"] != ip]
+                    self._drop_miner_runtime_locked(ip)
+            except OSError:
+                return _fail(
+                    "Could not save config.json. Check file access and try again."
+                )
         self.log_message("Miner(s) removed successfully.", "success")
         return {"ok": True}
 
-    def edit_miner(self, current_ip, nickname, new_ip, repasted_on=None):
+    def edit_miner(
+        self, current_ip, nickname, new_ip, repasted_on=None, row_id=_CURRENT_ROW
+    ):
         """Save a nickname and repaste date. A new address must be a board on the list.
 
         `repasted_on` is `YYYY-MM-DD`, blank to clear it, or None to keep it.
@@ -2524,9 +2593,19 @@ class TunerDashboard:
                 return _fail(error)
 
         def source(miners):
+            if not unique_miner_addresses(miners):
+                return (
+                    None,
+                    "The saved miner list changed. Review the miners and try again.",
+                )
             miner = next((m for m in miners if m["ip"] == current_ip), None)
             if miner is None:
                 return None, f"Miner with IP {current_ip} was not found."
+            if not _matches_row(miner, row_id):
+                return (
+                    None,
+                    f"Miner {current_ip} changed. Reopen Edit Miner and try again.",
+                )
             if new_ip != current_ip and any(m["ip"] == new_ip for m in miners):
                 return None, f"Miner with IP {new_ip} already exists."
             return miner, None
@@ -2559,10 +2638,7 @@ class TunerDashboard:
             miner, error = source(config.get("miners", []))
             if error:
                 return False
-            if (
-                miner != previous
-                or miner_address_token(current_ip) is not address_token
-            ):
+            if miner != previous or miner_address_token(current_ip) != address_token:
                 error = f"Miner {current_ip} changed. Reopen Edit Miner and try again."
                 return False
             miner.update(nickname=nickname, type=miner_type, ip=new_ip)
@@ -2615,7 +2691,7 @@ class TunerDashboard:
             "message": f"Updated miner settings: {nickname} ({miner_type}) at {new_ip}",
         }
 
-    def restart_miner(self, ip):
+    def restart_miner(self, ip, row_id=_CURRENT_ROW):
         """Restart one miner. The page confirms before it calls this."""
         ip = str(ip or "").strip()
         if not ip:
@@ -2659,6 +2735,9 @@ class TunerDashboard:
                 "warning",
             )
         try:
+            _, error = self._manual_target(ip, row_id, "the miner restart")
+            if error:
+                return error
             self.log_message(f"Restarting miner at {ip}...", "warning")
             message = restart_bitaxe(ip)
         finally:
@@ -3483,11 +3562,11 @@ class DashboardApi:
     def stop_autotuner(self):
         return self._dashboard.stop_autotuner()
 
-    def reset_baseline(self):
-        return self._dashboard.reset_baseline()
+    def reset_baseline(self, row_ids=None):
+        return self._dashboard.reset_baseline(row_ids)
 
-    def reset_miner_baseline(self, ip):
-        return self._dashboard.reset_miner_baseline(ip)
+    def reset_miner_baseline(self, ip, row_id=None):
+        return self._dashboard.reset_miner_baseline(ip, row_id)
 
     def get_hardware_limits(self):
         return self._dashboard.get_hardware_limits()
@@ -3507,17 +3586,19 @@ class DashboardApi:
     def cancel_scan(self):
         return self._dashboard.cancel_scan()
 
-    def remove_miner_address(self, ip):
-        return self._dashboard.remove_miner_address(ip)
+    def remove_miner_address(self, ip, row_id=None):
+        return self._dashboard.remove_miner_address(ip, row_id)
 
-    def edit_miner(self, current_ip, nickname, new_ip, repasted_on=None):
-        return self._dashboard.edit_miner(current_ip, nickname, new_ip, repasted_on)
+    def edit_miner(self, current_ip, nickname, new_ip, repasted_on=None, row_id=None):
+        return self._dashboard.edit_miner(
+            current_ip, nickname, new_ip, repasted_on, row_id
+        )
 
-    def restart_miner(self, ip):
-        return self._dashboard.restart_miner(ip)
+    def restart_miner(self, ip, row_id=None):
+        return self._dashboard.restart_miner(ip, row_id)
 
-    def restart_all_miners(self):
-        return self._dashboard.restart_all_miners()
+    def restart_all_miners(self, row_ids=None):
+        return self._dashboard.restart_all_miners(row_ids)
 
     def get_global_settings(self):
         return self._dashboard.get_global_settings()
