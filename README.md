@@ -236,7 +236,7 @@ Right-click a miner and choose **Reset to Baseline** to write its board's stock 
 
 If a reset is interrupted, **Since reset** moves only for miners whose stock start clocks were saved. A miner can reject the live change even when its start clocks were saved. Check **Activity** and the miner's readings before starting the tuner again.
 
-For new paste, a new cooler, or a new supply, set the date under **Edit Miner** ("Hardware changed on"). **Since change** then starts there.
+For new paste, a new cooler, or a new supply, set the date under **Edit Miner** ("Hardware changed on"). **Since change** looks for gaps of at least 20 minutes where the first reading after the gap is on the selected local date. The gap can begin the previous day: the search looks back 20 minutes before the date starts. **Since change** starts at the first reading after the longest qualifying gap, or at the beginning of the selected date if none qualifies.
 
 A miner shows as offline after three missed reads in a row (about 15 seconds). One missed read shows "no reply" under its phase. A reboot or a Wi-Fi blip looks like that.
 

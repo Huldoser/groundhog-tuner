@@ -1,13 +1,41 @@
+import datetime
+import io
 import os
 import sqlite3
+import struct
 import tempfile
 import time
 import unittest
 from contextlib import closing
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import history
 
 HOUR = 3600
+MIDNIGHT = int(datetime.datetime(2000, 1, 2, tzinfo=datetime.UTC).timestamp())
+
+
+def _local_clock(transition, before, after):
+    # One synthetic TZif transition, with two UTC offsets and no DST rules.
+    # ZoneInfo.from_file does not need the OS zone database or the tzdata package.
+    header = struct.pack(">4s16x6I", b"TZif", 0, 0, 0, 1, 2, 4)
+    data = struct.pack(
+        ">iBiBBiBB4s", transition, 1, before, 0, 0, after, 0, 2, b"A\0B\0"
+    )
+    zone = ZoneInfo.from_file(io.BytesIO(header + data))
+
+    class LocalDateTime(datetime.datetime):
+        def timestamp(self):
+            return datetime.datetime.timestamp(self.replace(tzinfo=zone))
+
+        @classmethod
+        def fromtimestamp(cls, stamp):
+            return datetime.datetime.fromtimestamp(stamp, zone).replace(tzinfo=None)
+
+    return mock.patch(
+        "history.datetime", wraps=datetime, datetime=LocalDateTime, time=datetime.time
+    )
 
 
 def _info(**overrides):
@@ -99,6 +127,32 @@ class StoreTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def test_schema_failure_closes_the_database_on_reads_and_writes(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            # Opening the table succeeds, but its timestamp index cannot be built.
+            db.execute("CREATE TABLE samples (ip TEXT)")
+        for operation, args in (
+            (history.load_samples, ()),
+            (history.record_event, ("a", "reset")),
+        ):
+            with (
+                self.subTest(operation=operation.__name__),
+                closing(sqlite3.connect(self.path)) as db,
+                mock.patch("history.sqlite3.connect", return_value=db),
+            ):
+                with self.assertRaises(sqlite3.OperationalError):
+                    operation(*args, path=self.path)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    db.execute("SELECT 1")
+
+    def test_failed_sample_batch_rolls_back_and_allows_retry(self):
+        history.record_samples([_sample(100)], self.path)
+        with self.assertRaises(sqlite3.IntegrityError):
+            history.record_samples([_sample(700), _sample(800, ip=None)], self.path)
+        history.record_samples([_sample(900)], self.path)
+        rows = history.load_samples(path=self.path)
+        self.assertEqual([row["ts"] for row in rows], [100, 900])
+
     def test_existing_database_keeps_legacy_columns_and_reset_events(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
@@ -182,7 +236,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([row["ts"] for row in never], [100, 900])
 
     def test_a_repaste_starts_when_the_miner_came_back_that_day(self):
-        start = 10 * 86400
+        start = history.day_start("2026-06-12")
         stamps = [start - 600, start + 600]
         # A short gap in the morning, then the long one: off for the repaste.
         stamps += range(start + 2400, start + 4 * HOUR, 600)
@@ -193,6 +247,86 @@ class StoreTests(unittest.TestCase):
             {"a": start, "b": start, "c": start}, self.path
         )
         self.assertEqual(moments, {"a": start + 6 * HOUR, "b": start, "c": start})
+
+    def test_change_day_ends_on_its_local_date_even_when_clocks_move(self):
+        start = MIDNIGHT
+        for hours in (23, 23.75, 24.5, 25):
+            with self.subTest(hours=hours):
+                # Simulate the clock change without changing the host time zone.
+                end = start + int(hours * HOUR)
+                late, following = f"late-{hours}", f"next-{hours}"
+                history.record_samples(
+                    [
+                        _sample(end - 1800, ip=late),
+                        _sample(end - 600, ip=late),
+                        _sample(end - 1800, ip=following),
+                        _sample(end, ip=following),
+                    ],
+                    self.path,
+                )
+                with _local_clock(start + 12 * HOUR, 0, 24 * HOUR - (end - start)):
+                    moments = history.repaste_moments(
+                        {late: start, following: start}, self.path
+                    )
+                self.assertEqual(moments, {late: end - 600, following: start})
+
+    def test_backward_jump_after_midnight_uses_the_date_of_each_gap_end(self):
+        start = MIDNIGHT - 24 * HOUR
+        self.record_gap_readings("next-date", MIDNIGHT - 1800, MIDNIGHT)
+        self.record_gap_readings("resumed-date", MIDNIGHT, MIDNIGHT + 2400)
+        self.record_gap_readings("lookback", MIDNIGHT - 1170, MIDNIGHT + 30)
+        with _local_clock(MIDNIGHT + 60, 0, -HOUR):
+            self.assertEqual(
+                history.repaste_moments(
+                    {"next-date": start, "resumed-date": start, "lookback": MIDNIGHT},
+                    self.path,
+                ),
+                {
+                    "next-date": start,
+                    "resumed-date": MIDNIGHT + 2400,
+                    "lookback": MIDNIGHT + 30,
+                },
+            )
+
+    def record_gap_readings(self, ip, before, after):
+        history.record_samples([_sample(before, ip), _sample(after, ip)], self.path)
+
+    def test_day_start_uses_the_beginning_of_the_local_date(self):
+        for transition, before, after, expected in (
+            # Repeated midnight, then dates beginning at 00:15 and 00:20.
+            (MIDNIGHT - 1740, 1800, -1800, MIDNIGHT - 1800),
+            (MIDNIGHT - HOUR, HOUR, HOUR + 900, MIDNIGHT - HOUR),
+            (MIDNIGHT - 600, 0, 1800, MIDNIGHT - 600),
+            # The entire date is skipped.
+            (MIDNIGHT + 10 * HOUR, -10 * HOUR, 14 * HOUR, None),
+        ):
+            with self.subTest(transition=transition, before=before, after=after):
+                with _local_clock(transition, before, after):
+                    self.assertEqual(history.day_start("2000-01-02"), expected)
+
+    def test_gap_still_counts_when_tomorrow_has_no_midnight(self):
+        start = MIDNIGHT - 25 * HOUR
+        transition = MIDNIGHT - HOUR
+        before, after = transition - 2400, transition - 600
+        self.record_gap_readings("a", before, after)
+        history.record_samples([_sample(transition + 2400)], self.path)
+        with _local_clock(transition, HOUR, HOUR + 900):
+            self.assertEqual(
+                history.repaste_moments({"a": start}, self.path), {"a": after}
+            )
+
+    def test_unrepresentable_dates_do_not_break_history(self):
+        self.record_gap_readings("a", MIDNIGHT, MIDNIGHT + 1800)
+        bad_clock = mock.Mock()
+        bad_clock.combine.return_value.timestamp.side_effect = OverflowError
+        bad_clock.fromtimestamp.side_effect = OSError
+        with mock.patch(
+            "history.datetime", wraps=datetime, datetime=bad_clock, time=datetime.time
+        ):
+            self.assertIsNone(history.day_start("2000-01-02"))
+            self.assertEqual(
+                history.repaste_moments({"a": MIDNIGHT}, self.path), {"a": MIDNIGHT}
+            )
 
     def test_day_start_is_local_midnight(self):
         start = history.day_start("2026-10-04")
