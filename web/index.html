@@ -112,7 +112,11 @@
         </div>
       </div>
 
-      <div id="history-body" class="history-body">
+      <div id="history-status" class="history-notice" hidden>
+        <span id="history-message" role="status"></span>
+        <button id="history-retry" type="button">Retry</button>
+      </div>
+      <div id="history-body" class="history-body" hidden>
         <div id="history-notice" class="history-notice" hidden></div>
         <div id="history-kpis" class="kpi-row"></div>
 
@@ -143,6 +147,7 @@
         </span>
         <span id="network-pools" class="network-pools"></span>
       </div>
+      <button type="button" id="check-status" class="quiet" title="Refresh tuner status without starting or pausing tuning" hidden>Check status</button>
     </footer>
   </div>
 

@@ -189,9 +189,13 @@ If a miner changes IP, right-click its row and choose **Edit Miner Settings**. T
 
 If the saved address changes or the miner is removed while an edit or confirmation is open, the app won't apply the action to a replacement at the old address. Select the miner again to edit, restart, reset or delete it. If the list changes while **Restart All Miners** or **Reset All to Baseline** is open, review the updated list and confirm again.
 
+In **Edit Miner Settings** and **AutoTuner Settings**, the fields lock while the app saves. **Close** dismisses the dialog without canceling the submitted change. If the app can't confirm the save, reopen the settings to check the values before trying again.
+
 ### Monitor or tune
 
 Opening the dashboard starts **read-only monitoring**. It reports an overheat trip without clearing it. **Start Autotuner** lets the tuner adjust and recover selected miners. **Pause tuning** stops further adjustments but leaves the current clocks and fan settings in place. Restart and Reset to Baseline are separate commands.
+
+If **Start Autotuner** or **Pause tuning** stays disabled after a change and **Check status** appears, click **Check status** to refresh the dashboard. It won't start or pause tuning or resend the previous command.
 
 Pause tuning before restarting or resetting the whole list. You can restart or reset a single miner that isn't being tuned while the others keep running. Wait for the command to finish before starting, editing or deleting miners, or saving AutoTuner Settings. If the app says a miner is busy, your changes weren't saved. Try again when the command finishes.
 
@@ -221,7 +225,7 @@ The **Limits** screen shows each board's firmware, regulator, and chip limits, t
 
 ## History
 
-The **History** tab shows how each miner ran.
+The **History** tab shows how each miner ran. If a read fails or takes longer than 15 seconds, choose **Retry** to read the saved samples again. Previous results stay visible only if they match the selected filters.
 
 - Every 10 minutes while the window is open, History saves a sample for each miner that replies. Samples go in `history.db` next to `config.json`. Each sample records the clock, temperatures (the hotter ASIC sensor if there are two), power and hashrate. Good hashrate subtracts the reported error share from the 10-minute average, falling back to the one-minute or live rate. If the error share is missing, good hashrate is unavailable.
 - A settled sample needs at least 10 minutes of uptime at the same clock and core voltage. A reported stop, pause, power fault or overheat starts that wait over for the affected miner. An older rolling average can still appear on the chart.
@@ -230,7 +234,7 @@ The **History** tab shows how each miner ran.
 
 ### Reset to baseline
 
-Double-click a miner to inspect its tuning limits. Clearing a field won't switch tuning off. To disable a miner, uncheck **Tune this miner**. You can copy limits between miners with the same board and mode. The app previews pasted values and asks for confirmation before saving higher limits. Review the changes: even identical boards can have different cooling and power supplies.
+Double-click a miner to inspect its tuning limits. Clearing a field won't switch tuning off. To disable a miner, uncheck **Tune this miner**. You can copy limits between miners with the same board and mode. The app previews pasted values and asks for confirmation before saving higher limits. Review the changes: even identical boards can have different cooling and power supplies. If a miner is replaced, its tuning settings change, or the mode presets shown in the form change while it is open, the app rejects the whole save. Close and reopen **AutoTuner Settings** to review the current values.
 
 Right-click a miner and choose **Reset to Baseline** to write its board's stock clocks and make them its start clocks. **Settings > Reset All to Baseline** does the same for every miner. Both ask first.
 

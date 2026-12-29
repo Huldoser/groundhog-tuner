@@ -144,12 +144,38 @@ START_REQUIRED_FIELDS = (
 )
 
 
+# Direct Python callers can update a subset. A page save always needs its draft.
+_DIRECT_SETTINGS = object()
+_STALE_SETTINGS = "Miner settings or presets changed. Close and reopen AutoTuner Settings before saving."
+
+
+def _tuner_sources(miners, config):
+    """Capture the targets, saved limits and displayed presets under _config_lock."""
+    sources = {}
+    for miner in miners:
+        ip = miner["ip"]
+        board = board_for_record(miner)
+        sources[ip] = (
+            board,
+            miner_address_token(ip),
+            miner.get("mode"),
+            miner.get("enabled"),
+            tuple(miner.get(key) for key in ALL_AUTOTUNE_FIELDS),
+            _tuner_presets(board, config),
+        )
+    return sources
+
+
 def _cells(limits):
     """Limits as the strings the AutoTuner form shows."""
     return {
         field: "" if limits.get(field) in (None, "") else str(limits.get(field))
         for field in ALL_AUTOTUNE_FIELDS
     }
+
+
+def _tuner_presets(board, config):
+    return {key: _cells(board_limits(board, config, key)) for key in modes.MODE_ORDER}
 
 
 def _same_cells(fields, preset, board):
@@ -1459,6 +1485,7 @@ class TunerDashboard:
         self._restart_running = False
         self._start_pending = False
         self._start_approval = None
+        self._tuner_draft = None
         self._rows = []
         self._log = deque(maxlen=LOG_LIMIT)
         self._log_seq = 0
@@ -1483,6 +1510,8 @@ class TunerDashboard:
         self._scan_cancel = threading.Event()
         self._scan_running = False
         self._close_requested = threading.Event()
+        self._close_lock = threading.Lock()
+        self._close_complete = False
         self._closed = threading.Event()
         self._wake = threading.Event()
         self._window = None
@@ -1501,7 +1530,14 @@ class TunerDashboard:
             print(message)
             raise SystemExit(message) from exc
 
-        self.start_background()
+        try:
+            self.start_background()
+            self._run_window(webview)
+        finally:
+            # Setup can fail or the event loop can exit without firing closing.
+            self._on_closing()
+
+    def _run_window(self, webview):
         page = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "web", "index.html"
         )
@@ -1535,16 +1571,22 @@ class TunerDashboard:
         # Commit shutdown with the same lock that starts and tracks workers.
         self._close_requested.set()
         self._scan_cancel.set()
-        with self._lock:
-            self.running = False
-            self._signal_all_stops()
-            self._closed.set()
-            threads = list(self.threads)
-        self._wake.set()
-        # Tuner threads are daemons. Join them so a confirmed setpoint is written
-        # before the process exits. Each join uses the same budget as Stop.
-        for thread in threads:
-            thread.join(timeout=12)
+        # A concurrent exit from run() must wait for the same cleanup, not
+        # start another round of joins or return while a save is finishing.
+        with self._close_lock:
+            if self._close_complete:
+                return
+            with self._lock:
+                self.running = False
+                self._signal_all_stops()
+                self._closed.set()
+                threads = list(self.threads)
+            self._wake.set()
+            # Tuner threads are daemons. Join them so a confirmed setpoint is written
+            # before the process exits. Each join uses the same budget as Stop.
+            for thread in threads:
+                thread.join(timeout=12)
+            self._close_complete = True
 
     def start_background(self):
         """Load saved miners and poll them until the window closes."""
@@ -2576,7 +2618,13 @@ class TunerDashboard:
         return {"ok": True}
 
     def edit_miner(
-        self, current_ip, nickname, new_ip, repasted_on=None, row_id=_CURRENT_ROW
+        self,
+        current_ip,
+        nickname,
+        new_ip,
+        repasted_on=None,
+        row_id=_CURRENT_ROW,
+        expected_metadata=None,
     ):
         """Save a nickname and repaste date. A new address must be a board on the list.
 
@@ -2618,6 +2666,14 @@ class TunerDashboard:
             return _fail("Could not read config.json. Check file access and try again.")
         if error:
             return _fail(error)
+        # A reopened form can still be based on a snapshot before the last save.
+        if expected_metadata is not None and expected_metadata != [
+            previous.get("nickname") or f"Miner-{current_ip}",
+            str(previous.get("repasted_on") or ""),
+        ]:
+            return _fail(
+                f"Miner {current_ip} changed. Reopen Edit Miner and try again."
+            )
 
         new_board = None
         if new_ip == current_ip:
@@ -2820,22 +2876,23 @@ class TunerDashboard:
 
     def get_autotuner_settings(self):
         """Per-miner limits, including blanks for unused sensors."""
-        miners = get_miners()
-        if not miners:
-            return _fail(
-                "Please add a miner first before modifying AutoTuner settings.",
-                "No Miners Found",
-                "warning",
-            )
-        config = load_config()
+        with _config_lock:
+            config = load_config()
+            miners = config.get("miners", [])
+            if not miners:
+                return _fail(
+                    "Please add a miner first before modifying AutoTuner settings.",
+                    "No Miners Found",
+                    "warning",
+                )
+            # One open form. Capture identity before any address can be reused.
+            draft = uuid4().hex
+            self._tuner_draft = (draft, _tuner_sources(miners, config))
         rows = []
         for miner in miners:
             board = board_for_record(miner)
             mode = modes.mode_for_record(miner, board)
-            presets = {
-                key: _cells(board_limits(board, config, key))
-                for key in modes.MODE_ORDER
-            }
+            presets = _tuner_presets(board, config)
             defaults = presets[mode.key]
             fields = {}
             for field in ALL_AUTOTUNE_FIELDS:
@@ -2878,20 +2935,32 @@ class TunerDashboard:
         return {
             "ok": True,
             "miners": rows,
+            "draft": draft,
             "modes": [
                 {"key": mode.key, "name": mode.name, "summary": mode.summary}
                 for mode in (modes.MODES[key] for key in modes.MODE_ORDER)
             ],
         }
 
-    def save_autotuner_settings(self, rows):
+    def save_autotuner_settings(self, rows, draft=_DIRECT_SETTINGS):
         """Validate all rows before saving. Only the checkbox disables a miner."""
         if not isinstance(rows, list):
             return _fail("Enter a number for each limit.")
-        boards = {miner.get("ip"): board_for_record(miner) for miner in get_miners()}
+        if draft is _DIRECT_SETTINGS:
+            boards = {
+                miner.get("ip"): board_for_record(miner) for miner in get_miners()
+            }
+        else:
+            with _config_lock:
+                pending = self._tuner_draft
+            if pending is None or draft != pending[0]:
+                return _fail(_STALE_SETTINGS)
+            # Parse against the board shown, not a replacement at its address.
+            sources = pending[1]
+            boards = {ip: source[0] for ip, source in sources.items()}
         parsed = []
         for row in rows:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or not isinstance(row.get("ip"), str):
                 return _fail("Enter a number for each limit.")
             incoming = row.get("fields") if isinstance(row.get("fields"), dict) else row
             board = boards.get(row.get("ip"), GAMMA_601)
@@ -2922,7 +2991,19 @@ class TunerDashboard:
         mode_changed = set()
 
         def mutate(config):
-            by_ip = {miner["ip"]: miner for miner in config.get("miners", [])}
+            miners = config.get("miners", [])
+            # A change to any submitted row invalidates the entire preview,
+            # including rows that would otherwise silently regain older caps.
+            if draft is not _DIRECT_SETTINGS:
+                if (
+                    self._tuner_draft is not pending
+                    or len(parsed) != len(sources)
+                    or {row["ip"] for row, _ in parsed} != sources.keys()
+                    or len(miners) != len(sources)
+                    or _tuner_sources(miners, config) != sources
+                ):
+                    return False
+            by_ip = {miner["ip"]: miner for miner in miners}
             for row, fields in parsed:
                 miner = by_ip.get(row.get("ip"))
                 if miner is None:
@@ -2945,8 +3026,18 @@ class TunerDashboard:
         with self._worker_change() as blocked:
             if blocked:
                 return blocked
-            if modify_config(mutate) is False:
-                return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
+            with _config_lock:
+                try:
+                    saved = modify_config(mutate)
+                except OSError:
+                    return _fail(
+                        "Could not save config.json. Check file access and try again."
+                    )
+                if saved is None:
+                    return _fail(_STALE_SETTINGS)
+                if saved is False:
+                    return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
+                self._tuner_draft = None
             # A running tuner reads its mode once, so a miner whose mode changed
             # starts over in the new one.
             for ip in [*stopped, *(ip for ip in enabled if ip in mode_changed)]:
@@ -3594,9 +3685,17 @@ class DashboardApi:
     def remove_miner_address(self, ip, row_id=None):
         return self._dashboard.remove_miner_address(ip, row_id)
 
-    def edit_miner(self, current_ip, nickname, new_ip, repasted_on=None, row_id=None):
+    def edit_miner(
+        self,
+        current_ip,
+        nickname,
+        new_ip,
+        repasted_on=None,
+        row_id=None,
+        expected_metadata=None,
+    ):
         return self._dashboard.edit_miner(
-            current_ip, nickname, new_ip, repasted_on, row_id
+            current_ip, nickname, new_ip, repasted_on, row_id, expected_metadata
         )
 
     def restart_miner(self, ip, row_id=None):
@@ -3614,8 +3713,8 @@ class DashboardApi:
     def get_autotuner_settings(self):
         return self._dashboard.get_autotuner_settings()
 
-    def save_autotuner_settings(self, rows):
-        return self._dashboard.save_autotuner_settings(rows)
+    def save_autotuner_settings(self, rows, draft=None):
+        return self._dashboard.save_autotuner_settings(rows, draft)
 
     def set_fullscreen(self, enabled):
         return self._dashboard.set_fullscreen(enabled)

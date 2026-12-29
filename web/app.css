@@ -205,11 +205,18 @@ h1 { font-size: 22px; letter-spacing: -0.02em; }
   align-items: center;
   justify-content: space-between;
   gap: 6px 16px;
+  /* Keep the former Check status hit area in the footer when it disappears. */
+  min-height: 55px;
   padding: 6px 0 8px;
   border-top: 1px solid var(--edge);
   color: var(--muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+#check-status {
+  align-self: flex-end;
+  margin-inline-start: auto;
 }
 
 .network {
