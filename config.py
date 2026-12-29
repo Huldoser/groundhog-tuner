@@ -698,13 +698,13 @@ def remove_miner(ip):
 
 
 def update_miner(ip, new_settings):
-    """Updates an existing miner's settings in config.json under one lock."""
+    """Return whether an existing miner's settings were saved under one lock."""
     global _last_good_config, _config_corrupt
     with _config_lock:
         config = load_config()
         if _config_corrupt and _last_good_config is None:
             print(CONFIG_CORRUPT_MESSAGE)
-            return
+            return False
         updated = False
         for miner in config.get("miners", []):
             if miner.get("ip") == ip:
@@ -714,12 +714,12 @@ def update_miner(ip, new_settings):
 
         if not updated:
             print(f"Error: Miner {ip} not found.")
-            return
+            return False
 
         _write_config(config)
         _last_good_config = copy.deepcopy(config)
         _config_corrupt = False
-        print(f"Updated miner {ip} settings successfully.")
+        return True
 
 
 def get_miners():

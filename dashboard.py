@@ -1552,7 +1552,15 @@ class TunerDashboard:
 
     def log_message(self, message, level="info"):
         """Append one activity line. Tuner threads call this directly."""
-        message = replace_ips_with_names(message, self._miner_names())
+        try:
+            names = self._miner_names()
+        except OSError:
+            # Nicknames are optional; settings I/O must not prevent logging.
+            names = {}
+        self._append_activity(replace_ips_with_names(message, names), level)
+
+    def _append_activity(self, message, level):
+        """Append a line without consulting the saved miner roster."""
         if level not in ("success", "warning", "error", "info"):
             level = "info"
         with self._lock:
@@ -1921,6 +1929,27 @@ class TunerDashboard:
         threading.Thread(target=join_threads, daemon=True).start()
         return {"ok": True}
 
+    def _reset_and_mark(self, miners):
+        # Keep history I/O out of the stagger. If the batch is interrupted,
+        # only miners whose learned setpoints were cleared get a marker.
+        completed = []
+        try:
+            return reset_miners_to_baseline(
+                miners, self.log_message, on_reset=completed.append
+            )
+        finally:
+            self._note_fresh_start(completed)
+
+    def _launch_failed(self, action, *, roster_unreadable=False):
+        reason = (
+            "Could not read the saved miner list."
+            if roster_unreadable
+            else "Please try again."
+        )
+        message = f"Could not start {action}. {reason}"
+        self._append_activity(message, "error")
+        return _fail(message)
+
     def reset_baseline(self):
         """Write factory clocks to every saved miner and forget the learned setpoint."""
         with self._lock:
@@ -1965,7 +1994,12 @@ class TunerDashboard:
                 "warning",
             )
 
-        miners = list(get_miners())
+        try:
+            miners = list(get_miners())
+        except OSError:
+            with self._lock:
+                self._baseline_reset_running = False
+            return self._launch_failed("the baseline reset", roster_unreadable=True)
         if not miners:
             with self._lock:
                 self._baseline_reset_running = False
@@ -1977,33 +2011,40 @@ class TunerDashboard:
 
         shared = fleet_stock(miners)
         target = "their stock clocks" if shared is None else shared[1]
-        self.log_message(f"Resetting miners to {target}.", "info")
 
         def work():
-            failed = 0
             try:
-                failed = reset_miners_to_baseline(miners, self.log_message)
-            finally:
-                self._note_fresh_start(
-                    [miner.get("ip") for miner in miners if miner.get("ip")]
+                self.log_message(f"Resetting miners to {target}.", "info")
+                failed = self._reset_and_mark(miners)
+            except Exception as exc:
+                self.log_message(
+                    f"Baseline reset interrupted: {exc}. Check each miner before tuning.",
+                    "error",
                 )
+                return
+            finally:
                 with self._lock:
                     self._baseline_reset_running = False
-                if failed:
-                    self.log_message(
-                        "Baseline reset finished with "
-                        f"{failed} miner(s) that did not accept "
-                        f"{target}. "
-                        "Learned setpoints were cleared.",
-                        "error",
-                    )
-                else:
-                    self.log_message(
-                        f"Baseline reset finished. Start Autotuner to tune from {target}.",
-                        "success",
-                    )
+            if failed:
+                self.log_message(
+                    "Baseline reset finished with "
+                    f"{failed} miner(s) that did not accept "
+                    f"{target}. "
+                    "Learned setpoints were cleared.",
+                    "error",
+                )
+            else:
+                self.log_message(
+                    f"Baseline reset finished. Start Autotuner to tune from {target}.",
+                    "success",
+                )
 
-        threading.Thread(target=work, daemon=True).start()
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except (RuntimeError, OSError):
+            with self._lock:
+                self._baseline_reset_running = False
+            return self._launch_failed("the baseline reset")
         return {
             "ok": True,
             "notice": _notice(
@@ -2022,7 +2063,10 @@ class TunerDashboard:
         ip = str(ip or "").strip()
         if not ip:
             return _fail("Please select a miner first.", "No Selection", "warning")
-        miner = next((row for row in get_miners() if row.get("ip") == ip), None)
+        try:
+            miner = next((row for row in get_miners() if row.get("ip") == ip), None)
+        except OSError:
+            return self._launch_failed("the baseline reset", roster_unreadable=True)
         if miner is None:
             return _fail(f"{ip} is not a saved miner.", "Miner Not Found", "warning")
         with self._lock:
@@ -2068,12 +2112,17 @@ class TunerDashboard:
                 "Autotuner Running",
                 "warning",
             )
-        stock = stock_text(board_for_record(miner))
-        self.log_message(f"Resetting {ip} to {stock}.", "info")
         try:
-            failed = reset_miners_to_baseline([miner], self.log_message)
+            stock = stock_text(board_for_record(miner))
+            self.log_message(f"Resetting {ip} to {stock}.", "info")
+            failed = self._reset_and_mark([miner])
+        except Exception as exc:
+            message = (
+                f"Baseline reset interrupted: {exc}. Check the miner before tuning."
+            )
+            self.log_message(message, "error")
+            return _fail(message, "Reset Failed")
         finally:
-            self._note_fresh_start([ip])
             with self._lock:
                 self._baseline_reset_running = False
         name = miner.get("nickname") or ip
@@ -2255,7 +2304,14 @@ class TunerDashboard:
                 "warning",
             )
 
-        miners = list(get_miners())
+        try:
+            miners = list(get_miners())
+        except OSError:
+            with self._lock:
+                self._restart_all_running = False
+            return self._launch_failed(
+                "the restart of all miners", roster_unreadable=True
+            )
         if not miners:
             with self._lock:
                 self._restart_all_running = False
@@ -2265,24 +2321,30 @@ class TunerDashboard:
                 "warning",
             )
 
-        self.log_message("Restarting all miners.", "warning")
-
         def work():
-            failed = 0
             try:
+                self.log_message("Restarting all miners.", "warning")
                 failed = restart_miners(miners, self.log_message)
+            except Exception as exc:
+                self.log_message(f"Restart of all miners interrupted: {exc}", "error")
+                return
             finally:
                 with self._lock:
                     self._restart_all_running = False
-                if failed:
-                    self.log_message(
-                        f"Restart of all miners finished with {failed} failure(s).",
-                        "error",
-                    )
-                else:
-                    self.log_message("Restart of all miners finished.", "success")
+            if failed:
+                self.log_message(
+                    f"Restart of all miners finished with {failed} failure(s).",
+                    "error",
+                )
+            else:
+                self.log_message("Restart of all miners finished.", "success")
 
-        threading.Thread(target=work, daemon=True).start()
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except (RuntimeError, OSError):
+            with self._lock:
+                self._restart_all_running = False
+            return self._launch_failed("the restart of all miners")
         return {"ok": True}
 
     def start_scan(self, start_ip, end_ip):
@@ -2314,7 +2376,6 @@ class TunerDashboard:
                 "total": total,
                 "message": "Starting scan...",
             }
-        self.log_message(f"Scanning network from {start_ip} to {end_ip}...", "info")
 
         def on_progress(index, total_count, _ip):
             with self._lock:
@@ -2329,6 +2390,9 @@ class TunerDashboard:
             cancelled = False
             failed = None
             try:
+                self.log_message(
+                    f"Scanning network from {start_ip} to {end_ip}...", "info"
+                )
                 found = detect_miners(
                     start_ip,
                     end_ip,
@@ -2336,15 +2400,15 @@ class TunerDashboard:
                     should_cancel=self._scan_cancel.is_set,
                 )
                 cancelled = self._scan_cancel.is_set()
+                self.load_rows()
             except Exception as exc:
                 failed = exc
             finally:
                 with self._lock:
                     self._scan_running = False
                     self._scan = None
-            self.load_rows()
             if failed is not None:
-                self.log_message(f"Scan failed: {failed}", "error")
+                self._append_activity(f"Scan failed: {failed}", "error")
             elif cancelled:
                 self.log_message("Scan cancelled.", "warning")
             else:
@@ -2352,7 +2416,13 @@ class TunerDashboard:
                     f"Scan finished. Added {len(found)} miner(s).", "success"
                 )
 
-        threading.Thread(target=scan_task, daemon=True).start()
+        try:
+            threading.Thread(target=scan_task, daemon=True).start()
+        except (RuntimeError, OSError):
+            with self._lock:
+                self._scan_running = False
+                self._scan = None
+            return self._launch_failed("the network scan")
         return {"ok": True}
 
     def cancel_scan(self):

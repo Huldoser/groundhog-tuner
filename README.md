@@ -228,7 +228,11 @@ The **History** tab shows how each miner ran.
 
 Double-click a miner to inspect its tuning limits. Clearing a field won't switch tuning off. To disable a miner, uncheck **Tune this miner**. You can copy limits between miners with the same board and mode. The app previews pasted values and asks for confirmation before saving higher limits. Review the changes: even identical boards can have different cooling and power supplies.
 
-Right-click a miner and choose **Reset to Baseline** to write its board's stock clocks and make them its start clocks. **Settings > Reset All to Baseline** does the same for every miner. Both ask first, and the reset is marked in the history. For new paste, a new cooler, or a new supply, set the date under **Edit Miner** ("Hardware changed on"). **Since change** then starts there.
+Right-click a miner and choose **Reset to Baseline** to write its board's stock clocks and make them its start clocks. **Settings > Reset All to Baseline** does the same for every miner. Both ask first.
+
+If a reset is interrupted, **Since reset** moves only for miners whose stock start clocks were saved. A miner can reject the live change even when its start clocks were saved. Check **Activity** and the miner's readings before starting the tuner again.
+
+For new paste, a new cooler, or a new supply, set the date under **Edit Miner** ("Hardware changed on"). **Since change** then starts there.
 
 A miner shows as offline after three missed reads in a row (about 15 seconds). One missed read shows "no reply" under its phase. A reboot or a Wi-Fi blip looks like that.
 

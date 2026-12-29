@@ -3983,6 +3983,7 @@ class SessionTests(unittest.TestCase):
         def update(ip, settings):
             updates.append((ip, dict(settings)))
             miner.update(settings)
+            return True
 
         def log(message, level="info"):
             logs.append((level, message))
@@ -4042,6 +4043,7 @@ class SessionTests(unittest.TestCase):
 
         def update(ip, settings):
             cleared.append((ip, dict(settings)))
+            return True
 
         def log(message, level="info"):
             logs.append((level, message))
@@ -4087,6 +4089,7 @@ class SessionTests(unittest.TestCase):
 
         def update(ip, settings):
             cleared.append(ip)
+            return True
 
         with (
             mock.patch.object(autotune, "set_system_settings", set_settings),
@@ -4097,6 +4100,50 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(set(calls), {"10.0.0.1", "10.0.0.2"})
         self.assertEqual(set(cleared), {"10.0.0.1", "10.0.0.2"})
         self.assertEqual(len(calls), 2)
+
+    def test_parallel_reset_reports_unsaved_clocks_after_finishing_peers(self):
+        miners = [{"ip": "missing"}, {"ip": "saved"}]
+        for error in (None, OSError("disk full")):
+            completed = []
+
+            def update(ip, settings, failure=error):
+                if ip == "saved":
+                    return True
+                if failure is not None:
+                    raise failure
+                return False
+
+            with (
+                self.subTest(error=error),
+                mock.patch.object(
+                    autotune, "set_system_settings", return_value="Applied"
+                ),
+                mock.patch.object(autotune, "update_miner", update),
+                mock.patch.object(threading, "excepthook") as unhandled,
+            ):
+                with self.assertRaisesRegex(
+                    OSError if error else RuntimeError,
+                    "disk full" if error else "missing",
+                ):
+                    autotune.reset_miners_to_baseline(
+                        miners, mock.Mock(), parallel=True, on_reset=completed.append
+                    )
+                unhandled.assert_not_called()
+                self.assertEqual(completed, ["saved"])
+
+    def test_parallel_reset_joins_started_workers_on_launch_failure(self):
+        first, second = mock.Mock(), mock.Mock()
+        second.start.side_effect = RuntimeError("refused")
+        with (
+            mock.patch.object(threading, "Thread", side_effect=[first, second]),
+            self.assertRaisesRegex(RuntimeError, "refused"),
+        ):
+            autotune.reset_miners_to_baseline(
+                [{"ip": "a"}, {"ip": "b"}], mock.Mock(), parallel=True
+            )
+        first.start.assert_called_once()
+        first.join.assert_called_once()
+        second.join.assert_not_called()
 
     def test_restart_miners_keeps_going_after_a_failure(self):
         calls = []
