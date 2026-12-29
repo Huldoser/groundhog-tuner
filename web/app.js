@@ -21,7 +21,7 @@ const $ = (id) => document.getElementById(id);
 
 let logCursor = 0;
 let selectedIp = "";
-let editIp = "";
+let editSession = null;
 let scanWasRunning = false;
 let fullscreen = false;
 let polling = false;
@@ -57,6 +57,7 @@ function openModal(id) {
 }
 
 function closeModal(id) {
+  if (id === "edit") editSession = null;
   $(id).hidden = true;
   clearSelection();
 }
@@ -608,7 +609,7 @@ async function onRun() {
       let result = await bridge.start_autotuner();
       if (result && result.confirm) {
         const yes = await confirmAction(result.confirm);
-        result = yes ? await bridge.start_autotuner(true) : null;
+        result = yes ? await bridge.start_autotuner(result.confirm.token) : null;
       }
       if (result && result.notice) showNotice(result.notice);
     }
@@ -771,7 +772,8 @@ async function loadLimits() {
 function openEdit() {
   const miner = requireSelection("Please select a miner first.");
   if (!miner) return;
-  editIp = miner.ip;
+  // The same address can be reopened before a previous save returns.
+  editSession = { ip: miner.ip };
   $("edit-name").value = miner.name === "-" ? "" : miner.name;
   $("edit-ip").value = miner.ip;
   $("edit-repasted").value = miner.repasted_on || "";
@@ -786,23 +788,26 @@ function openEdit() {
 async function submitEdit(event) {
   event.preventDefault();
   const bridge = api();
-  if (!bridge) return;
+  const session = editSession;
   const button = $("edit-submit");
+  if (!bridge || !session || button.disabled) return;
   const newIp = $("edit-ip").value.trim();
   button.disabled = true;
-  button.textContent = newIp !== editIp ? "Checking board..." : "Save";
+  button.textContent = newIp !== session.ip ? "Checking board..." : "Save";
   setFormError("edit-error", "");
   try {
-    const result = await bridge.edit_miner(editIp, $("edit-name").value, newIp, $("edit-repasted").value);
+    const result = await bridge.edit_miner(session.ip, $("edit-name").value, newIp, $("edit-repasted").value);
     if (!result.ok) {
-      setFormError("edit-error", result.message);
+      if (session === editSession) setFormError("edit-error", result.message);
       return;
     }
-    closeModal("edit");
+    if (session === editSession) closeModal("edit");
     poll();
   } finally {
-    button.disabled = false;
-    button.textContent = "Save";
+    if (session === editSession) {
+      button.disabled = false;
+      button.textContent = "Save";
+    }
   }
 }
 

@@ -13,8 +13,9 @@ import socket
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime
+from uuid import uuid4
 
 import requests
 
@@ -64,6 +65,7 @@ from config import (
     FIRMWARE_TRIP_MARGIN_C,
     FIRMWARE_VR_TRIP_C,
     INTERNET_SWITCHES,
+    _config_lock,
     adopted_hostname,
     board_limits,
     config_problem,
@@ -73,6 +75,7 @@ from config import (
     get_miners,
     internet_switch_on,
     load_config,
+    miner_address_token,
     miner_type_from_info,
     modify_config,
     new_miner_mode,
@@ -1404,6 +1407,7 @@ class TunerDashboard:
 
     def __init__(self):
         self._lock = threading.RLock()
+        self._edit_lock = threading.Lock()
         self.running = False
         self.threads = []
         self.stop_event = None
@@ -1413,6 +1417,7 @@ class TunerDashboard:
         self._baseline_reset_running = False
         self._restart_all_running = False
         self._start_pending = False
+        self._start_approval = None
         self._rows = []
         self._log = deque(maxlen=LOG_LIMIT)
         self._log_seq = 0
@@ -1714,8 +1719,8 @@ class TunerDashboard:
     def start_autotuner(self, confirmed=False):
         """Start one tuner thread per enabled miner that has the required limits.
 
-        A miner on an unverified board needs one confirmation. Without
-        `confirmed`, the reply asks the page for it and nothing starts.
+        A miner on an unverified board needs one confirmation. The page must
+        return the token from the prompt for the current unverified targets.
         """
         with self._lock:
             self._reap_threads_locked()
@@ -1733,6 +1738,7 @@ class TunerDashboard:
             else:
                 blocked = None
                 self._start_pending = True
+                approval, self._start_approval = self._start_approval, None
         if blocked == "baseline":
             self.log_message(
                 "Wait for the baseline reset to finish before starting.", "warning"
@@ -1759,15 +1765,23 @@ class TunerDashboard:
 
         notice = None
         try:
-            config = load_config()
+            # Snapshot address identities with the same read as the settings.
+            # The address may be removed and restored while we build the prompt.
+            with _config_lock:
+                config = load_config()
+                enabled_miners = [
+                    miner
+                    for miner in config.get("miners", [])
+                    if miner.get("enabled", False)
+                ]
+                address_tokens = {
+                    m["ip"]: miner_address_token(m["ip"])
+                    for m in enabled_miners
+                    if needs_experimental_ok(m)
+                }
             interval = config.get("monitor_interval", 5)
             self.log_message("Checking AutoTuner settings before starting...", "info")
 
-            enabled_miners = [
-                miner
-                for miner in config.get("miners", [])
-                if miner.get("enabled", False)
-            ]
             ready_miners = []
             missing_settings = []
             for miner in enabled_miners:
@@ -1785,28 +1799,57 @@ class TunerDashboard:
 
             unconfirmed = [m for m in ready_miners if needs_experimental_ok(m)]
             names = ", ".join(m.get("nickname") or m["ip"] for m in unconfirmed)
+
+            def targets(miners, token_for_ip):
+                return Counter(
+                    (m["ip"], board_for_record(m).version, token_for_ip(m["ip"]))
+                    for m in miners
+                )
+
+            current_targets = targets(unconfirmed, address_tokens.__getitem__)
+            expired = "The unverified miner list may have changed. Click Start to review it again."
+            if confirmed and (confirmed, current_targets) != approval:
+                return _fail(expired, "Start Confirmation Expired", "warning")
             if unconfirmed and not confirmed:
                 boards = sorted({board_for_record(m).name for m in unconfirmed})
+                labels = []
+                for miner in unconfirmed:
+                    details = (board_for_record(miner).name, miner.get("nickname"))
+                    labels.append(f"{miner['ip']} ({', '.join(filter(None, details))})")
+                token = uuid4().hex
+                with self._lock:
+                    self._start_approval = (token, current_targets)
                 return {
                     "ok": False,
                     "confirm": {
                         "title": "Unverified Boards",
                         "message": EXPERIMENTAL_PROMPT.format(
-                            boards=" and ".join(boards), names=names
+                            boards=" and ".join(boards), names=", ".join(labels)
                         ),
                         "confirmLabel": "Start",
+                        "token": token,
                     },
                 }
             if unconfirmed:
-                confirmed_ips = {m["ip"] for m in unconfirmed}
 
                 def mark_confirmed(config):
-                    for saved in config.get("miners", []):
-                        if saved.get("ip") in confirmed_ips:
-                            saved["experimental_ok"] = True
+                    pending = [
+                        m
+                        for m in config.get("miners", [])
+                        if m.get("enabled", False)
+                        and needs_experimental_ok(m)
+                        and not missing_start_fields(m)
+                    ]
+                    if targets(pending, miner_address_token) != current_targets:
+                        return False
+                    for miner in pending:
+                        miner["experimental_ok"] = True
 
-                if modify_config(mark_confirmed) is False:
+                saved = modify_config(mark_confirmed)
+                if saved is False:
                     return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
+                if saved is None:
+                    return _fail(expired, "Start Confirmation Expired", "warning")
                 self.log_message(
                     f"Confirmed tuning on unverified boards: {names}.", "warning"
                 )
@@ -2351,16 +2394,27 @@ class TunerDashboard:
             repasted_on, error = parse_repaste_date(repasted_on)
             if error:
                 return _fail(error)
-        miners = get_miners()
-        previous = next((miner for miner in miners if miner["ip"] == current_ip), None)
-        if previous is None:
-            return _fail(f"Miner with IP {current_ip} was not found.")
-        if new_ip != current_ip and any(miner["ip"] == new_ip for miner in miners):
-            return _fail(f"Miner with IP {new_ip} already exists.")
+
+        def source(miners):
+            miner = next((m for m in miners if m["ip"] == current_ip), None)
+            if miner is None:
+                return None, f"Miner with IP {current_ip} was not found."
+            if new_ip != current_ip and any(m["ip"] == new_ip for m in miners):
+                return None, f"Miner with IP {new_ip} already exists."
+            return miner, None
+
+        try:
+            with _config_lock:
+                previous, error = source(get_miners())
+                address_token = miner_address_token(current_ip) if not error else None
+        except OSError:
+            return _fail("Could not read config.json. Check file access and try again.")
+        if error:
+            return _fail(error)
 
         new_board = None
         if new_ip == current_ip:
-            miner_type = self._miner_type(current_ip)
+            miner_type = previous.get("type") or "Unknown"
         else:
             info = get_system_info(new_ip)
             if isinstance(info, str):
@@ -2369,15 +2423,50 @@ class TunerDashboard:
             if new_board is None:
                 return _fail(f"{new_ip}: {board_list_note(info)}", "Unsupported Board")
             miner_type = miner_type_from_info(info)
-            self._signal_miner_stop(current_ip)
 
-        if (
-            self._apply_miner_edit(
-                current_ip, nickname, new_ip, miner_type, repasted_on, new_board
-            )
-            is False
-        ):
-            return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
+        def mutate(config):
+            # Another edit or scan can finish while the board probe is in flight.
+            # Recheck both addresses under the same lock as the write.
+            nonlocal error
+            miner, error = source(config.get("miners", []))
+            if error:
+                return False
+            if (
+                miner != previous
+                or miner_address_token(current_ip) is not address_token
+            ):
+                error = f"Miner {current_ip} changed. Reopen Edit Miner and try again."
+                return False
+            miner.update(nickname=nickname, type=miner_type, ip=new_ip)
+            if new_board is not None:
+                if board_for_record(miner).version != new_board.version:
+                    miner.pop("experimental_ok", None)
+                miner["board"] = new_board.version
+            if repasted_on is not None:
+                miner["repasted_on"] = repasted_on
+            return True
+
+        # Serialize the handoff with other edits. Settings readers cannot see
+        # the successful move until the old worker has been told to stop.
+        with self._edit_lock:
+            try:
+                with self._lock, _config_lock:
+                    saved = modify_config(mutate)
+                    if saved is False:
+                        return _fail(
+                            CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error"
+                        )
+                    if saved is None:
+                        return _fail(error)
+                    if new_ip != current_ip:
+                        self._signal_miner_stop(current_ip)
+            except OSError:
+                return _fail(
+                    "Could not save config.json. Check file access and try again."
+                )
+            if new_ip != current_ip:
+                self._start_miners_if_running([new_ip])
+            self.load_rows()
         self.log_message(
             f"Updated miner settings: {nickname} ({miner_type}) at {new_ip}", "success"
         )
@@ -2391,8 +2480,6 @@ class TunerDashboard:
                 else f"Cleared {label}'s repaste date.",
                 "success",
             )
-        if new_ip != current_ip:
-            self._start_miners_if_running([new_ip])
         return {
             "ok": True,
             "message": f"Updated miner settings: {nickname} ({miner_type}) at {new_ip}",
@@ -2955,30 +3042,6 @@ class TunerDashboard:
         update_miner(ip, {"nickname": hostname})
         row["name"] = hostname
 
-    def _apply_miner_edit(
-        self, current_ip, nickname, new_ip, miner_type, repasted_on=None, board=None
-    ):
-        def mutate(config):
-            for miner in config.get("miners", []):
-                if miner["ip"] == current_ip:
-                    miner["nickname"] = nickname
-                    miner["type"] = miner_type
-                    miner["ip"] = new_ip
-                    if board is not None:
-                        miner["board"] = board.version
-                    if repasted_on is not None:
-                        miner["repasted_on"] = repasted_on
-                    break
-
-        if modify_config(mutate) is False:
-            return False
-        self.load_rows()
-        return True
-
-    def _miner_type(self, ip, fallback="Unknown"):
-        stored = get_miner_defaults(ip)
-        return stored.get("type") or fallback
-
     def _miner_names(self):
         names = {}
         for miner in get_miners():
@@ -3238,7 +3301,7 @@ class DashboardApi:
         return self._dashboard.get_snapshot(since_log_id, focused)
 
     def start_autotuner(self, confirmed=False):
-        return self._dashboard.start_autotuner(bool(confirmed))
+        return self._dashboard.start_autotuner(confirmed)
 
     def stop_autotuner(self):
         return self._dashboard.stop_autotuner()

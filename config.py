@@ -59,6 +59,7 @@ CONFIG_CORRUPT_MESSAGE = (
     "Fix that file before saving. The empty defaults were not written over it."
 )
 _config_lock = threading.RLock()
+_miner_address_tokens = {}
 _last_good_config = None
 _config_corrupt = False
 
@@ -528,6 +529,11 @@ def _keep_backup(raw, version):
 
 def _write_config(config):
     """Write config.json via a temp file in the same directory, then rename it."""
+    addresses = [
+        miner.get("ip")
+        for miner in config.get("miners") or []
+        if isinstance(miner, dict)
+    ]
     config_path = os.path.abspath(CONFIG_FILE)
     directory = os.path.dirname(config_path) or "."
     fd, temp_path = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".json")
@@ -543,6 +549,15 @@ def _write_config(config):
         except OSError:
             pass
         raise
+    for ip in tuple(_miner_address_tokens):
+        if ip not in addresses:
+            del _miner_address_tokens[ip]
+
+
+def miner_address_token(ip):
+    """Identity of a present address, retired when a write removes it."""
+    with _config_lock:
+        return _miner_address_tokens.setdefault(ip, object())
 
 
 def new_miner_mode(board, config=None, mode=None):
