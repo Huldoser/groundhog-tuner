@@ -13,7 +13,7 @@ import sqlite3
 import statistics
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import config
 from boards import asic_temp, axeos_flag_set, power_fault_set
@@ -108,12 +108,14 @@ def history_path():
     )
 
 
+@contextmanager
 def _connect(path):
-    connection = sqlite3.connect(path, timeout=10)
-    connection.row_factory = sqlite3.Row
-    for statement in _SCHEMA:
-        connection.execute(statement)
-    return connection
+    """Close the database before releasing the lock, even if setup fails."""
+    with _db_lock, closing(sqlite3.connect(path, timeout=10)) as connection:
+        connection.row_factory = sqlite3.Row
+        for statement in _SCHEMA:
+            connection.execute(statement)
+        yield connection
 
 
 def _number(value):
@@ -217,7 +219,7 @@ def record_samples(samples, path=None):
     rows = [
         tuple(sample.get(column) for column in SAMPLE_COLUMNS) for sample in samples
     ]
-    with _db_lock, closing(_connect(path)) as connection, connection:
+    with _connect(path) as connection, connection:
         connection.executemany(statement, rows)
 
 
@@ -225,7 +227,7 @@ def record_event(ip, kind, ts=None, path=None):
     """Keep a dated event, such as `reset`, for one miner."""
     path = path or history_path()
     moment = int(time.time() if ts is None else ts)
-    with _db_lock, closing(_connect(path)) as connection, connection:
+    with _connect(path) as connection, connection:
         connection.execute(
             "INSERT INTO events (ts, ip, kind) VALUES (?, ?, ?)", (moment, ip, kind)
         )
@@ -236,7 +238,7 @@ def last_events(kind, path=None):
     path = path or history_path()
     if not os.path.exists(path):
         return {}
-    with _db_lock, closing(_connect(path)) as connection:
+    with _connect(path) as connection:
         rows = connection.execute(
             "SELECT ip, MAX(ts) AS ts FROM events WHERE kind = ? GROUP BY ip", (kind,)
         ).fetchall()
@@ -263,7 +265,7 @@ def load_samples(since=None, path=None, ip=None):
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
     query += " ORDER BY ts, ip"
-    with _db_lock, closing(_connect(path)) as connection:
+    with _connect(path) as connection:
         return [dict(row) for row in connection.execute(query, params).fetchall()]
 
 
@@ -476,36 +478,69 @@ def summarize(samples, metric, ip=None, *, fleet=None):
 
 
 def day_start(date_text):
-    """Unix seconds at local midnight of a `YYYY-MM-DD` date, or None."""
+    """Unix seconds at the start of a local `YYYY-MM-DD` date, or None."""
     try:
         day = datetime.date.fromisoformat(str(date_text or "").strip())
-    except ValueError:
+        # The default fold (0) selects the first of two midnights.
+        midnight = datetime.datetime.combine(day, datetime.time.min)
+        start = int(midnight.timestamp())
+        if datetime.datetime.fromtimestamp(start) == midnight:
+            return start
+
+        # For a missing midnight the two folds bracket the forward jump.
+        # Find the transition, not midnight shifted by the size of the gap.
+        earlier = int(midnight.replace(fold=1).timestamp())
+        while earlier < start:
+            middle = (earlier + start) // 2
+            if datetime.datetime.fromtimestamp(middle) < midnight:
+                earlier = middle + 1
+            else:
+                start = middle
+        return start if datetime.datetime.fromtimestamp(start).date() == day else None
+    except (ValueError, OverflowError, OSError):
         return None
-    return int(time.mktime(day.timetuple()))
+
+
+def _local_date(ts):
+    try:
+        return datetime.datetime.fromtimestamp(ts).date()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def repaste_moments(days, path=None):
     """{ip: unix seconds} for repaste days, moved to when each miner came back.
 
-    `days` is `{ip: local midnight}`. A repaste powers the miner off, so its
-    samples that day have a gap. The first sample after the longest gap of at
-    least two sample intervals marks the new paste. Without one, midnight stays.
+    `days` is `{ip: start of local date}`. The first sample after the longest
+    gap of at least two sample intervals marks the new paste if it is on that
+    date; the preceding sample can be in the lookback before the date starts.
+    Without a qualifying gap, keep the start of the date.
     """
     moments = dict(days)
     path = path or history_path()
     if not days or not os.path.exists(path):
         return moments
-    with _db_lock, closing(_connect(path)) as connection:
+    with _connect(path) as connection:
         for ip, start in days.items():
+            day = _local_date(start)
+            if day is None:
+                continue
+            # Bound the (ip, ts) seek: wall times within one date differ by
+            # less than 24h, and each UTC offset is less than 24h in magnitude.
+            # A rollback across midnight can make that date non-contiguous.
             rows = connection.execute(
                 "SELECT ts FROM samples WHERE ip = ? AND ts >= ? AND ts < ? "
                 "ORDER BY ts",
-                (ip, start - 2 * SAMPLE_SECONDS, start + 86400),
+                (ip, start - 2 * SAMPLE_SECONDS, start + 3 * 86400),
             ).fetchall()
             stamps = [int(row["ts"]) for row in rows]
             longest = 2 * SAMPLE_SECONDS - 1
             for before, after in itertools.pairwise(stamps):
-                if after >= start and after - before > longest:
+                if (
+                    after >= start
+                    and after - before > longest
+                    and _local_date(after) == day
+                ):
                     longest = after - before
                     moments[ip] = after
     return moments
@@ -541,7 +576,7 @@ def period_samples(
     if not fleet or not os.path.exists(path):
         return []
     query = f"SELECT {', '.join(SAMPLE_COLUMNS)} FROM samples WHERE ip = ? AND ts >= ?"
-    with _db_lock, closing(_connect(path)) as connection:
+    with _connect(path) as connection:
         samples = [
             dict(row)
             for address in fleet
