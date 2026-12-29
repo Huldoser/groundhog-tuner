@@ -356,7 +356,10 @@ function renderKpis(data, scale) {
   if (data.best) {
     addKpi(row, bestLabel(data), scaled(data.best.value, scale), scale.unit, conditionsText(data.best), "good");
   } else {
-    addKpi(row, bestLabel(data), "No result yet", "", "Needs a sample whose clocks held for 10 minutes.", "quiet");
+    const needs = data.filters.ip
+      ? "Needs a sample whose clocks held for 10 minutes."
+      : "Needs settled readings from all saved miners in the same poll.";
+    addKpi(row, bestLabel(data), "No result yet", "", needs, "quiet");
   }
   if (finite(data.typical)) {
     addKpi(
@@ -385,7 +388,7 @@ function chartSeries(data) {
   const list = [];
   miners.forEach((miner) => {
     const points = (data.series || {})[miner.ip];
-    if (!points || !points.length) return;
+    if (!Array.isArray(points) || !points.length) return;
     if (data.filters.ip && data.filters.ip !== miner.ip) return;
     list.push({ ip: miner.ip, name: miner.name, color: seriesColor(miner.slot), points });
   });
@@ -570,7 +573,6 @@ function hoverTrend(event) {
 /* Loading and rendering */
 
 function renderHistory(data) {
-  syncFilters(data);
   renderNotice(data);
   const values = [
     ...Object.values(data.series || {}).flatMap((points) => points.map((point) => point[1])),
@@ -593,12 +595,13 @@ async function loadHistory() {
   historyState.loading = true;
   $("history-body").classList.add("loading");
   try {
-    const result = await bridge.get_history({
-      ip: historyState.ip,
-      period: historyState.period,
-      metric: historyState.metric,
-    });
+    const { ip, period, metric } = historyState;
+    const result = await bridge.get_history({ ip, period, metric });
+    // A newer selection is queued. Neither this reply nor a cached redraw
+    // should change the controls that the next request will read.
+    if (ip !== historyState.ip || period !== historyState.period || metric !== historyState.metric) return;
     if (result && result.ok) {
+      syncFilters(result);
       historyState.data = result;
       if (historyState.view === "history") renderHistory(result);
     } else if (result && result.notice) {

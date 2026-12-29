@@ -219,7 +219,7 @@ The **History** tab shows how each miner ran.
 
 - While the window is open, every miner is saved every 10 minutes in `history.db` next to `config.json`. Each sample has the clock, the 10-minute hashrate less the error share, the temperatures, and the power. A sample counts as settled once its setpoint and the miner's uptime are at least 10 minutes old, and the results use only settled samples.
 - The filters pick one miner or the whole fleet, a period (24 hours to everything, **Since reset**, or **Since change**), and a measure: good hashrate, efficiency (J/TH, lower is better), or clock.
-- **Best** and **Typical** use settled samples; the time chart includes all samples. Hover a point to see the readings, or click a miner's name in the legend to show just that miner.
+- **Best** and **Typical** use settled samples. For **All miners**, each saved miner must have a settled reading for the selected measure in the same poll. The chart still shows individual readings from incomplete polls. Removing a miner takes it out of the fleet results without deleting its history. Hover a point to see the readings, or click a miner's name in the legend to show just that miner.
 
 ### Reset to baseline
 

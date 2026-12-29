@@ -1,6 +1,7 @@
 """Exercise the local desktop page with Chrome and the real settings bridge."""
 
 import os
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -8,6 +9,7 @@ from unittest import mock
 import boards
 import config
 import dashboard
+import history
 from test_dashboard import temp_config
 
 
@@ -58,10 +60,11 @@ class SettingsBrowserTests(unittest.TestCase):
         page.expose_function("readTuner", bridge.get_autotuner_settings)
         page.expose_function("saveTuner", bridge.save_autotuner_settings)
         page.expose_function("snapshot", bridge.get_snapshot)
+        page.expose_function("readHistory", bridge.get_history)
         page.goto(Path(__file__).with_name("web").joinpath("index.html").as_uri())
         page.evaluate("""async () => {
             window.pywebview = { api: {get_autotuner_settings: readTuner,
-                save_autotuner_settings: saveTuner, get_snapshot: snapshot} };
+                get_history: readHistory, save_autotuner_settings: saveTuner, get_snapshot: snapshot} };
             await poll();
         }""")
 
@@ -70,6 +73,60 @@ class SettingsBrowserTests(unittest.TestCase):
 
     def select(self, index):
         self.page.locator("#tuner-list button").nth(index).click()
+
+    def test_partial_history_draws_only_miners_with_recorded_points(self):
+        saved = config.load_config()
+        saved["miners"][2]["ip"] = "constructor"
+        config.save_config(saved)
+        now = int(time.time())
+        history.record_samples(
+            [
+                {"ip": ip, "ts": now, "good_hashrate": 900, "settled": 1}
+                for ip in ("192.0.2.1", "192.0.2.2", "192.0.2.99")
+            ]
+        )
+        p = self.page
+        p.click("#tab-history")
+        p.wait_for_selector("#history-kpis .kpi")
+        self.assertIn("all saved miners", p.inner_text("#history-kpis"))
+        legend = p.locator("#trend-legend button")
+        self.assertEqual(legend.all_text_contents(), ["Alpha", "Bravo"])
+        self.assertEqual(p.locator("#trend-chart svg .series").count(), 2)
+        legend.first.click()
+        p.wait_for_function("() => !historyState.loading")
+        self.assertEqual(p.input_value("#history-miner"), "192.0.2.1")
+        self.assertIn("900", p.inner_text("#history-kpis"))
+
+    def test_slow_history_read_and_cached_redraw_keep_the_latest_filters(self):
+        p = self.page
+        p.evaluate("""() => {
+            window.requestsSeen = [];
+            window.pywebview.api.get_history = async filters => {
+                requestsSeen.push(filters);
+                if (requestsSeen.length === 2) {
+                    await new Promise(resolve => { window.finishRead = resolve; });
+                }
+                return readHistory(filters);
+            };
+        }""")
+        p.click("#tab-history")
+        p.wait_for_selector("#history-kpis .kpi")
+        self.assertIn("all saved miners", p.inner_text("#history-kpis"))
+        p.click('[data-period="all"]')
+        p.wait_for_function("() => !!window.finishRead")
+        p.click('[data-period="24h"]')
+        p.click('[data-metric="efficiency"]')
+        p.select_option("#history-miner", "192.0.2.1")
+        p.click("#tab-miners")
+        p.click("#tab-history")
+        p.evaluate("finishRead()")
+        p.wait_for_function("() => requestsSeen.length >= 3 && !historyState.loading")
+        self.assertEqual(
+            p.evaluate("requestsSeen.at(-1)"),
+            {"ip": "192.0.2.1", "period": "24h", "metric": "efficiency"},
+        )
+        self.assertEqual(p.input_value("#history-miner"), "192.0.2.1")
+        self.assertEqual(p.inner_text("#trend-title"), "Efficiency over time")
 
     def test_retyping_watts_preserves_enabled_even_across_rows(self):
         p = self.page

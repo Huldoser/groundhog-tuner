@@ -259,6 +259,23 @@ class SummaryTests(unittest.TestCase):
         efficiency = history.fleet_points(samples, "efficiency")
         self.assertAlmostEqual(efficiency[0]["value"], 30.0 / 1.5)
 
+    def test_fleet_results_require_matching_measurements_in_one_round(self):
+        for metric, missing in (
+            ("efficiency", {"power": None}),
+            ("efficiency", {"hashrate": 0}),
+            ("frequency", {"frequency": None}),
+            ("good_hashrate", {"good_hashrate": None}),
+        ):
+            with self.subTest(metric=metric, missing=missing):
+                samples = [_sample(100), _sample(100, ip="b", **missing)]
+                result = history.summarize(samples, metric)
+                self.assertIsNone(result["best"])
+                self.assertIsNone(result["typical"])
+                self.assertEqual(len(result["series"]["a"]), 1)
+        # Independent observations within a ten-minute bucket are not one poll.
+        split = [_sample(100), _sample(101, ip="b")]
+        self.assertIsNone(history.summarize(split, "good_hashrate")["best"])
+
     def test_a_round_with_an_unsettled_miner_is_not_a_result(self):
         ts = self._hour(5, 9)
         samples = [_sample(ts, ip="a"), _sample(ts, ip="b", settled=0)]
@@ -296,6 +313,23 @@ class SummaryTests(unittest.TestCase):
         summary = history.summarize(samples, "efficiency", ip="a")
         self.assertEqual(summary["series"]["a"], [[100, 17.0], [1300, 17.0]])
         self.assertEqual(summary["settled_count"], 2)
+
+    def test_overflowing_fleet_totals_do_not_become_results(self):
+        samples = [_sample(100, ip, good=1e308, power=1e308) for ip in ("a", "b")]
+        for metric in ("good_hashrate", "efficiency"):
+            with self.subTest(metric=metric):
+                result = history.summarize(samples, metric)
+                self.assertIsNone(result["best"])
+                self.assertIsNone(result["typical"])
+
+    def test_unrepresentable_efficiency_is_not_a_result_or_chart_point(self):
+        for rate in (1e-322, 1e-308):
+            for ip in (None, "a"):
+                with self.subTest(rate=rate, ip=ip):
+                    samples = [_sample(100, hashrate=rate), _sample(700)]
+                    result = history.summarize(samples, "efficiency", ip=ip)
+                    self.assertEqual(result["settled_count"], 1)
+                    self.assertEqual(result["series"]["a"], [[700, 17.0]])
 
     def test_long_series_are_averaged_down(self):
         start = self._hour(1, 0)
