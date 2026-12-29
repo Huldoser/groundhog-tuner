@@ -241,6 +241,33 @@ class LoopTests(unittest.TestCase):
             app._display_loop()
         app._wake.wait.assert_called_once_with(dashboard.STATUS_REFRESH_SECONDS)
 
+    def test_a_partial_refresh_joins_readers_before_allowing_a_retry(self):
+        app = TunerDashboard()
+        app._rows = [
+            blank_miner_row("Alpha", "192.0.2.1"),
+            blank_miner_row("Bravo", "192.0.2.2"),
+        ]
+        first, second = mock.Mock(), mock.Mock()
+        second.start.side_effect = RuntimeError("refused")
+        first.join.side_effect = lambda: self.assertTrue(app._status_refresh_running)
+        with (
+            mock.patch.object(app, "_apply_results") as apply,
+            mock.patch("dashboard.get_system_info", return_value={}) as read,
+        ):
+            with (
+                mock.patch("dashboard.threading.Thread", side_effect=[first, second]),
+                self.assertRaisesRegex(RuntimeError, "refused"),
+            ):
+                app.refresh_once()
+            first.join.assert_called_once_with()
+            second.join.assert_not_called()
+            apply.assert_not_called()
+            self.assertFalse(app._status_refresh_running)
+            app.refresh_once()
+            self.assertEqual(read.call_count, 2)
+            apply.assert_called_once()
+            self.assertEqual(len(apply.call_args.args[0]), 2)
+
     def test_a_refresh_runs_once_at_a_time_and_only_with_miners(self):
         app = TunerDashboard()
         with mock.patch("dashboard.get_system_info") as read:

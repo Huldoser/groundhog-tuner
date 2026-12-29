@@ -2994,10 +2994,15 @@ class TunerDashboard:
                 threading.Thread(target=read, args=(index, ip), daemon=True)
                 for index, ip in enumerate(ips)
             ]
-            for reader in readers:
-                reader.start()
-            for reader in readers:
-                reader.join()
+            started = []
+            try:
+                for reader in readers:
+                    reader.start()
+                    started.append(reader)
+            finally:
+                # Keep the refresh reserved even if a later reader cannot start.
+                for reader in started:
+                    reader.join()
             self._apply_results([result for result in results if result])
         finally:
             with self._lock:

@@ -173,6 +173,26 @@ class ScanTests(TempConfigCase):
         ):
             return config.detect_miners("10.0.0.1", "10.0.0.3", **kwargs)
 
+    def test_a_partial_launch_stops_new_claims_and_joins_only_started_workers(self):
+        self.save()
+        progress = mock.Mock()
+        first, second, third = mock.Mock(), mock.Mock(), mock.Mock()
+        second.start.side_effect = RuntimeError("refused")
+        with mock.patch(
+            "config.threading.Thread", side_effect=[first, second, third]
+        ) as make:
+            # The first worker only gets a turn after the second launch fails.
+            first.join.side_effect = lambda: make.call_args_list[0].kwargs["target"]()
+            with self.assertRaisesRegex(RuntimeError, "refused"):
+                self.scan({}, on_progress=progress)
+        first.join.assert_called_once_with()
+        second.join.assert_not_called()
+        third.start.assert_not_called()
+        third.join.assert_not_called()
+        progress.assert_not_called()
+        self.assertEqual(self.scan({}, on_progress=progress), [])
+        self.assertEqual(progress.call_count, 3)
+
     def test_a_bad_range_finds_nothing(self):
         with mock.patch("builtins.print") as printed:
             self.assertEqual(config.detect_miners("10.0.0.1", "nope"), [])

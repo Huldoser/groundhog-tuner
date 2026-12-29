@@ -294,10 +294,19 @@ def detect_miners(start_ip, end_ip, on_progress=None, should_cancel=None):
         threading.Thread(target=worker, daemon=True)
         for _ in range(min(SCAN_WORKERS, total))
     ]
-    for thread in workers:
-        thread.start()
-    for thread in workers:
-        thread.join()
+    started = []
+    try:
+        for thread in workers:
+            thread.start()
+            started.append(thread)
+    finally:
+        # A refused launch must not leave workers claiming more addresses
+        # or publishing progress after the scan has reported failure.
+        if len(started) != len(workers):
+            with claim_lock:
+                stopped = True
+        for thread in started:
+            thread.join()
     detected_miners = [found[index] for index in sorted(found)]
 
     if not detected_miners:
