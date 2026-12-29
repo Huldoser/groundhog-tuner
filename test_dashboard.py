@@ -63,6 +63,25 @@ def temp_config(miners=None):
             config._config_corrupt = old_corrupt
 
 
+@contextmanager
+def _join_fleet_workers():
+    """Keep the temporary config and miner mocks alive until every worker exits."""
+    workers = []
+
+    class Worker(threading.Thread):
+        def start(self):
+            super().start()
+            workers.append(self)
+
+    with mock.patch("dashboard.threading", wraps=threading) as threads:
+        threads.Thread = Worker
+        try:
+            yield
+        finally:
+            for worker in workers:
+                worker.join()
+
+
 class DisplayHelperTests(unittest.TestCase):
     def test_over_limit_reads_text_numbers(self):
         self.assertTrue(dashboard.over_limit("15.2", 15))
@@ -1478,17 +1497,15 @@ class SnapshotTests(unittest.TestCase):
 
         with temp_config([miner]):
             app = TunerDashboard()
-            with mock.patch("dashboard.reset_miners_to_baseline", fake_reset):
+            with (
+                mock.patch("dashboard.reset_miners_to_baseline", fake_reset),
+                _join_fleet_workers(),
+            ):
                 result = app.reset_baseline()
                 self.assertTrue(result["ok"])
                 self.assertEqual(result["notice"]["title"], "Baseline Reset Started")
-                self.assertTrue(called.wait(2))
-                # The reset thread still marks the reset in history.db inside
-                # this temporary folder. Let it finish before the folder goes.
-                deadline = time.time() + 2
-                while app._baseline_reset_running and time.time() < deadline:
-                    time.sleep(0.01)
-                self.assertFalse(app._baseline_reset_running)
+            self.assertTrue(called.is_set())
+            self.assertFalse(app._baseline_reset_running)
         self.assertFalse(seen["kwargs"].get("parallel", False))
 
     def test_reset_miner_baseline_resets_only_that_miner(self):
@@ -1563,23 +1580,24 @@ class SnapshotTests(unittest.TestCase):
             seen["args"] = args
             seen["kwargs"] = kwargs
             called.set()
-            release.wait(2)
+            release.wait()
 
         with temp_config([first, second]):
             app = TunerDashboard()
-            with mock.patch("dashboard.restart_miners", fake_restart):
-                result = DashboardApi(app).restart_all_miners()
-                self.assertTrue(result["ok"])
-                self.assertNotIn("notice", result)
-                self.assertTrue(called.wait(2))
-                blocked = app.restart_all_miners()
-                self.assertFalse(blocked["ok"])
-                self.assertIn("already in progress", blocked["message"])
-                release.set()
-                for _ in range(40):
-                    if not app._restart_running:
-                        break
-                    time.sleep(0.05)
+            with (
+                mock.patch("dashboard.restart_miners", fake_restart),
+                _join_fleet_workers(),
+            ):
+                try:
+                    result = DashboardApi(app).restart_all_miners()
+                    self.assertTrue(result["ok"])
+                    self.assertNotIn("notice", result)
+                    self.assertTrue(called.wait(5))
+                    blocked = app.restart_all_miners()
+                    self.assertFalse(blocked["ok"])
+                    self.assertIn("already in progress", blocked["message"])
+                finally:
+                    release.set()
         self.assertEqual(
             [miner["ip"] for miner in seen["args"][0]], ["10.0.0.8", "10.0.0.9"]
         )
@@ -1915,43 +1933,36 @@ class SnapshotTests(unittest.TestCase):
             "BM1370 601", "10.0.0.8", "Alpha", config.get_default_config()
         )
 
-        def finished(app, phrase):
-            for _ in range(40):
-                lines = [
-                    line
-                    for line in app.get_snapshot(0)["log"]
-                    if phrase in line["text"]
-                ]
-                if lines:
-                    return lines[-1]
-                time.sleep(0.05)
-            return None
+        def check_failure(app, phrase, detail):
+            log = app.get_snapshot(0)["log"]
+            lines = [line for line in log if phrase in line["text"]]
+            self.assertEqual(len(lines), 1, log)
+            self.assertEqual(lines[0]["level"], "error")
+            self.assertIn(detail, lines[0]["text"])
 
         with temp_config([miner]):
             app = TunerDashboard()
-            with mock.patch(
-                "autotune.set_system_settings",
-                return_value="10.0.0.8 -> Error setting system settings: down",
+            with (
+                mock.patch(
+                    "autotune.set_system_settings",
+                    return_value="10.0.0.8 -> Error setting system settings: down",
+                ),
+                _join_fleet_workers(),
             ):
-                started = app.reset_baseline()
-                self.assertTrue(started["ok"])
-                line = finished(app, "Baseline reset finished")
-            self.assertIsNotNone(line)
-            self.assertEqual(line["level"], "error")
-            self.assertIn("did not accept", line["text"])
+                self.assertTrue(app.reset_baseline()["ok"])
+            check_failure(app, "Baseline reset finished", "did not accept")
 
         with temp_config([miner]):
             app = TunerDashboard()
-            with mock.patch(
-                "autotune.restart_bitaxe",
-                return_value="10.0.0.8 -> Error restarting system: down",
+            with (
+                mock.patch(
+                    "autotune.restart_bitaxe",
+                    return_value="10.0.0.8 -> Error restarting system: down",
+                ),
+                _join_fleet_workers(),
             ):
-                started = app.restart_all_miners()
-                self.assertTrue(started["ok"])
-                line = finished(app, "Restart of all miners finished")
-            self.assertIsNotNone(line)
-            self.assertEqual(line["level"], "error")
-            self.assertIn("failure", line["text"])
+                self.assertTrue(app.restart_all_miners()["ok"])
+            check_failure(app, "Restart of all miners finished", "failure")
 
 
 def _gamma(ip, name):
@@ -2094,11 +2105,9 @@ class HistoryScreenTests(unittest.TestCase):
             ):
                 self.assertTrue(app.reset_miner_baseline("10.0.0.9")["ok"])
                 self.assertEqual(set(history.last_events("reset")), {"10.0.0.9"})
-                self.assertTrue(app.reset_baseline()["ok"])
-                for _ in range(40):
-                    if not app._baseline_reset_running:
-                        break
-                    time.sleep(0.05)
+                with _join_fleet_workers():
+                    self.assertTrue(app.reset_baseline()["ok"])
+                self.assertFalse(app._baseline_reset_running)
             self.assertEqual(
                 set(history.last_events("reset")), {"10.0.0.8", "10.0.0.9"}
             )
