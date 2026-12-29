@@ -1996,6 +1996,61 @@ class HistoryScreenTests(unittest.TestCase):
             self.assertEqual(one["best"]["value"], 900.0)
             self.assertEqual(set(one["series"]), {"10.0.0.9"})
 
+    def test_fleet_history_excludes_removed_miners_without_erasing_their_data(self):
+        alpha, former = "192.0.2.1", "192.0.2.2"
+        with temp_config([_gamma(alpha, "Alpha")]):
+            now = int(time.time())
+            history.record_samples(
+                [
+                    {"ip": ip, "ts": ts, "good_hashrate": rate, "settled": 1}
+                    for ip, ts, rate in (
+                        (alpha, now, 900),
+                        (former, now, 1500),
+                        (former, now - 600, 1700),
+                    )
+                ]
+            )
+            history.record_event(former, "reset", now - 300)
+            app = TunerDashboard()
+            for period in history.PERIODS:
+                with self.subTest(period=period):
+                    result = app.get_history({"period": period})
+                    self.assertEqual(result["best"]["value"], 900)
+                    self.assertEqual(result["sample_count"], 1)
+                    self.assertEqual(result["series"], {alpha: [[now, 900]]})
+                    self.assertEqual(result["resets"], {})
+            config.save_config(config.get_default_config())
+            self.assertEqual(app.get_history()["sample_count"], 0)
+            self.assertEqual(len(history.load_samples(ip=former)), 2)
+            self.assertEqual(history.last_events("reset"), {former: now - 300})
+
+    def test_fleet_results_need_a_full_round_but_charts_keep_partial_history(self):
+        alpha, beta = "192.0.2.1", "192.0.2.2"
+        with temp_config([_gamma(alpha, "Alpha"), _gamma(beta, "Beta")]):
+            app = TunerDashboard()
+            now = int(time.time())
+            row = {"ip": alpha, "ts": now - 1200, "good_hashrate": 3000, "settled": 1}
+            history.record_samples([row])
+            self.assertIsNone(app.get_history()["best"])
+            history.record_samples(
+                [
+                    dict(row, ts=now, good_hashrate=1000),
+                    dict(row, ts=now, ip=beta, good_hashrate=900),
+                    dict(row, ts=now - 600, ip=beta),
+                ]
+            )
+            history.record_event(alpha, "reset", now - 60)
+            for period, count in (("all", 3), ("reset", 2)):
+                with self.subTest(period=period):
+                    result = app.get_history({"period": period})
+                    self.assertEqual(result["sample_count"], count)
+                    self.assertEqual(result["settled_count"], 1)
+                    self.assertEqual(result["best"]["value"], 1900)
+                    self.assertEqual(result["typical"], 1900)
+                    self.assertEqual(len(result["series"][beta]), 2)
+                    self.assertEqual(len(result["series"][alpha]), count - 1)
+            self.assertEqual(app.get_history({"ip": beta})["best"]["value"], 3000)
+
     def test_since_repaste_starts_each_miner_at_its_saved_day(self):
         today = datetime.now().date().isoformat()
         alpha = _gamma("10.0.0.8", "Alpha")

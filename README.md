@@ -217,9 +217,10 @@ The **Limits** screen shows each board's firmware, regulator, and chip limits, t
 
 The **History** tab shows how each miner ran.
 
-- While the window is open, every miner is saved every 10 minutes in `history.db` next to `config.json`. Each sample has the clock, the 10-minute hashrate less the error share, the temperatures, and the power. A sample counts as settled once its setpoint and the miner's uptime are at least 10 minutes old, and the results use only settled samples.
+- Every 10 minutes while the window is open, History saves a sample for each miner that replies. Samples go in `history.db` next to `config.json`. Each sample records the clock, temperatures (the hotter ASIC sensor if there are two), power and hashrate. Good hashrate subtracts the reported error share from the 10-minute average, falling back to the one-minute or live rate. If the error share is missing, good hashrate is unavailable.
+- A settled sample needs at least 10 minutes of uptime at the same clock and core voltage. A reported stop, pause, power fault or overheat starts that wait over for the affected miner. An older rolling average can still appear on the chart.
 - The filters pick one miner or the whole fleet, a period (24 hours to everything, **Since reset**, or **Since change**), and a measure: good hashrate, efficiency (J/TH, lower is better), or clock.
-- **Best** and **Typical** use settled samples; the time chart includes all samples. Hover a point to see the readings, or click a miner's name in the legend to show just that miner.
+- **Best** and **Typical** use settled samples. For **All miners**, each saved miner must have a settled reading for the selected measure in the same poll. The chart still shows individual readings from incomplete polls. Removing a miner takes it out of the fleet results without deleting its history. Hover a point to see the readings, or click a miner's name in the legend to show just that miner.
 
 ### Reset to baseline
 

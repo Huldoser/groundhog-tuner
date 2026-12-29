@@ -16,6 +16,7 @@ import time
 from contextlib import closing
 
 import config
+from boards import asic_temp, axeos_flag_set, power_fault_set
 
 SAMPLE_SECONDS = 10 * 60
 # A sample is settled when its setpoint and the miner's uptime are at least this
@@ -116,9 +117,11 @@ def _connect(path):
 
 
 def _number(value):
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if math.isnan(number) or math.isinf(number):
         return None
@@ -130,9 +133,37 @@ def _positive(value):
     return number if number is not None and number > 0 else None
 
 
-def _whole(value):
+def _clock_value(value):
+    # Keep fractional steps for comparison, but only store values that
+    # round to a positive SQLite INTEGER. One bad miner must not lose a poll.
     number = _number(value)
-    return None if number is None else int(round(number))
+    return number if number is not None and 0 < round(number) < 2**63 else None
+
+
+def _whole(value):
+    number = _clock_value(value)
+    return None if number is None else round(number)
+
+
+def _running_setpoint(info):
+    """An observed interruption invalidates the rolling window, even between writes."""
+    frequency = _clock_value(info.get("frequency"))
+    voltage = _clock_value(info.get("coreVoltage"))
+    if (
+        frequency is None
+        or voltage is None
+        or axeos_flag_set(info.get("miningPaused"))
+        or axeos_flag_set(info.get("overheat_mode"))
+        or power_fault_set(info.get("power_fault"))
+    ):
+        return None
+    # A reported stop takes precedence over stale averages. Missing or
+    # null readings fall back to the next available rate.
+    for key in ("hashRate", "hashRate_1m", "hashRate_10m"):
+        rate = info.get(key)
+        if rate is not None:
+            return (frequency, voltage) if _positive(rate) is not None else None
+    return None
 
 
 def sample_hashrate(info):
@@ -149,9 +180,8 @@ def sample_from_info(ip, name, info, phase, settled, now):
     hashrate = sample_hashrate(info)
     error = _number(info.get("errorPercentage"))
     good = None
-    if hashrate is not None:
-        kept = 1 - (min(max(error or 0.0, 0.0), 100.0) / 100.0)
-        good = hashrate * kept
+    if hashrate is not None and error is not None and 0 <= error <= 100:
+        good = hashrate * (1 - error / 100.0)
     sample = {
         "ts": int(now),
         "ip": ip,
@@ -161,7 +191,7 @@ def sample_from_info(ip, name, info, phase, settled, now):
         "hashrate": hashrate,
         "good_hashrate": good,
         "error_pct": error,
-        "asic_temp": _positive(info.get("temp")),
+        "asic_temp": _positive(asic_temp(info)),
         "vr_temp": _positive(info.get("vrTemp")),
         "power": _positive(info.get("power")),
         "settled": 1 if settled and hashrate is not None else 0,
@@ -263,9 +293,11 @@ class HistoryRecorder:
         for ip, name, info, phase in readings:
             if not isinstance(info, dict):
                 continue
-            setpoint = (info.get("frequency"), info.get("coreVoltage"))
+            setpoint = _running_setpoint(info)
             known = self._setpoints.get(ip)
-            if known is None or known[0] != setpoint:
+            if setpoint is None:
+                self.forget(ip)
+            elif known is None or known[0] != setpoint:
                 self._setpoints[ip] = (setpoint, now)
             live.append((ip, name, info, phase))
         if self._next_write is None:
@@ -275,10 +307,13 @@ class HistoryRecorder:
         self._next_write = now + self._interval
         samples = []
         for ip, name, info, phase in live:
-            held = now - self._setpoints[ip][1]
+            known = self._setpoints.get(ip)
             uptime = _number(info.get("uptimeSeconds"))
-            settled = held >= SETTLED_SECONDS and (
-                uptime is None or uptime >= SETTLED_SECONDS
+            settled = (
+                known is not None
+                and now - known[1] >= SETTLED_SECONDS
+                and uptime is not None
+                and uptime >= SETTLED_SECONDS
             )
             samples.append(sample_from_info(ip, name, info, phase, settled, now))
         record_samples(samples, self._path_fn())
@@ -292,7 +327,8 @@ def metric_value(sample, metric):
         rate = _positive(sample.get("hashrate"))
         if power is None or rate is None:
             return None
-        return power / (rate / 1000.0)
+        terahashes = rate / 1000.0
+        return _positive(power / terahashes) if terahashes else None
     if metric == "frequency":
         return _positive(sample.get("frequency"))
     return _positive(sample.get("good_hashrate"))
@@ -303,31 +339,31 @@ def _mean(values):
     return sum(kept) / len(kept) if kept else None
 
 
-def fleet_points(samples, metric):
-    """One point per sample round for the whole fleet.
-
-    Good hashrate adds up, efficiency is total watts over total hashrate, and
-    clock is the average. A round is settled only when every miner in it is.
-    """
+def fleet_points(samples, metric, fleet=None):
+    """Rank only complete rounds; the recorder gives every row in a poll one ts."""
+    if fleet is None:
+        fleet = {sample["ip"] for sample in samples}
     rounds = {}
     for sample in samples:
-        rounds.setdefault(int(sample["ts"]) // SAMPLE_SECONDS, []).append(sample)
+        rounds.setdefault(int(sample["ts"]), []).append(sample)
     points = []
-    for key in sorted(rounds):
-        group = rounds[key]
-        if metric == "efficiency":
-            power = sum(_positive(item.get("power")) or 0 for item in group)
-            rate = sum(_positive(item.get("hashrate")) or 0 for item in group)
-            value = power / (rate / 1000.0) if power > 0 and rate > 0 else None
+    for ts, group in sorted(rounds.items()):
+        values = [metric_value(item, metric) for item in group]
+        if None in values or {item["ip"] for item in group} != fleet:
+            value = None
+        elif metric == "efficiency":
+            # Pool watts and rates from the same miners, not individual J/TH.
+            power = sum(float(item["power"]) for item in group)
+            rate = sum(float(item["hashrate"]) for item in group)
+            value = _positive(power / (rate / 1000.0))
         elif metric == "frequency":
-            value = _mean(_positive(item.get("frequency")) for item in group)
+            value = _positive(_mean(values))
         else:
-            rates = [_positive(item.get("good_hashrate")) for item in group]
-            value = sum(rate for rate in rates if rate) or None
+            value = _positive(sum(values))
         point = {
-            "ts": max(int(item["ts"]) for item in group),
+            "ts": ts,
             "value": value,
-            "settled": all(item.get("settled") for item in group),
+            "settled": value is not None and all(item.get("settled") for item in group),
             "asic_temp": _mean(_positive(item.get("asic_temp")) for item in group),
             "frequency": _mean(_positive(item.get("frequency")) for item in group),
             "voltage": _mean(_positive(item.get("voltage")) for item in group),
@@ -374,7 +410,7 @@ def _downsample(rows, span):
     return points
 
 
-def summarize(samples, metric, ip=None):
+def summarize(samples, metric, ip=None, *, fleet=None):
     """Everything the History screen draws for one miner or the whole fleet.
 
     `samples` are already limited to the chosen period. Best and typical use
@@ -388,7 +424,7 @@ def summarize(samples, metric, ip=None):
         samples = [sample for sample in samples if sample["ip"] == ip]
         points = miner_points(samples, metric)
     else:
-        points = fleet_points(samples, metric)
+        points = fleet_points(samples, metric, fleet)
     settled = [
         point for point in points if point["settled"] and point["value"] is not None
     ]
@@ -475,24 +511,42 @@ def repaste_moments(days, path=None):
     return moments
 
 
-def period_samples(period, now, ip=None, path=None, repastes=None):
-    """Samples for a period key.
+def period_samples(
+    period, now, ip=None, path=None, repastes=None, *, fleet=None, resets=None
+):
+    """Samples for a period key, optionally limited to the saved fleet.
 
     `reset` starts each miner at its last baseline reset, and `repaste` at its
     repaste. `repastes` is `{ip: unix seconds}` from `repaste_moments`.
     """
     seconds = PERIODS.get(period, PERIODS["7d"])
-    if period in ("reset", "repaste"):
-        if period == "reset":
-            starts = last_events("reset", path)
-        else:
-            starts = dict(repastes or {})
-        if ip:
-            return load_samples(starts.get(ip), path, ip)
-        # A miner with no start keeps all of its samples.
-        samples = load_samples(None, path)
+    since = None if seconds is None else int(now - seconds)
+    starts = {}
+    if period == "reset":
+        starts = last_events("reset", path) if resets is None else resets
+    elif period == "repaste":
+        starts = repastes or {}
+    if ip:
+        return load_samples(starts.get(ip, since), path, ip)
+    if fleet is None:
         return [
-            sample for sample in samples if sample["ts"] >= starts.get(sample["ip"], 0)
+            sample
+            for sample in load_samples(since, path)
+            if sample["ts"] >= starts.get(sample["ip"], 0)
         ]
-    since = None if seconds is None else now - seconds
-    return load_samples(since, path, ip)
+
+    # Seek directly to each miner's first eligible row via the (ip, ts) key.
+    # A recent reset shouldn't require loading years of discarded samples.
+    path = path or history_path()
+    if not fleet or not os.path.exists(path):
+        return []
+    query = f"SELECT {', '.join(SAMPLE_COLUMNS)} FROM samples WHERE ip = ? AND ts >= ?"
+    with _db_lock, closing(_connect(path)) as connection:
+        samples = [
+            dict(row)
+            for address in fleet
+            for row in connection.execute(
+                query, (address, starts.get(address, since or 0))
+            )
+        ]
+    return sorted(samples, key=lambda row: (row["ts"], row["ip"]))

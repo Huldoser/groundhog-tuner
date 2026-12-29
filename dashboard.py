@@ -2140,16 +2140,26 @@ class TunerDashboard:
             for index, miner in enumerate(saved)
             if miner.get("ip")
         ]
+        fleet = {miner["ip"] for miner in miners}
         ip = str(filters.get("ip") or "").strip()
-        if ip not in {miner["ip"] for miner in miners}:
+        if ip not in fleet:
             ip = ""
         try:
             repastes = history.repaste_moments(repaste_starts(saved))
+            resets = {
+                address: ts
+                for address, ts in history.last_events("reset").items()
+                if address in fleet
+            }
             samples = history.period_samples(
-                period, time.time(), ip or None, repastes=repastes
+                period,
+                time.time(),
+                ip or None,
+                repastes=repastes,
+                fleet=fleet,
+                resets=resets,
             )
-            summary = history.summarize(samples, metric, ip or None)
-            resets = history.last_events("reset")
+            summary = history.summarize(samples, metric, ip or None, fleet=fleet)
         except sqlite3.Error as exc:
             return _fail(f"The history could not be read: {exc}", "History")
         return {

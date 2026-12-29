@@ -412,10 +412,30 @@ def firmware_check(info):
     return "", ""
 
 
+def axeos_flag_set(value):
+    """Interpret the flags AxeOS sends for overheat, pause and fan control."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false")
+    try:
+        return float(value) != 0
+    except (TypeError, ValueError, OverflowError):
+        return bool(value)
+
+
+def power_fault_set(value):
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "none", "null")
+    return bool(value)
+
+
 def _reading(value):
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) and number > 0 else None
 
