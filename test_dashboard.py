@@ -1147,7 +1147,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertFalse(app._controls_locked()["restart_all_enabled"])
             refused = app.restart_all_miners()
             self.assertFalse(refused["ok"])
-            self.assertFalse(app._restart_all_running)
+            self.assertFalse(app._restart_running)
 
     def test_restart_miner_waits_for_baseline_and_restart_all(self):
         miner = config.new_miner_record(
@@ -1160,7 +1160,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertFalse(blocked["ok"])
             self.assertIn("baseline", blocked["message"])
             app._baseline_reset_running = False
-            app._restart_all_running = True
+            app._restart_running = True
             blocked = app.restart_miner("10.0.0.8")
             self.assertFalse(blocked["ok"])
             self.assertIn("restart", blocked["message"].lower())
@@ -1577,14 +1577,14 @@ class SnapshotTests(unittest.TestCase):
                 self.assertIn("already in progress", blocked["message"])
                 release.set()
                 for _ in range(40):
-                    if not app._restart_all_running:
+                    if not app._restart_running:
                         break
                     time.sleep(0.05)
         self.assertEqual(
             [miner["ip"] for miner in seen["args"][0]], ["10.0.0.8", "10.0.0.9"]
         )
         self.assertNotIn("stagger_seconds", seen["kwargs"])
-        self.assertFalse(app._restart_all_running)
+        self.assertFalse(app._restart_running)
 
     def test_restart_all_without_miners_stays_idle(self):
         with temp_config([]):
@@ -1592,7 +1592,7 @@ class SnapshotTests(unittest.TestCase):
             result = app.restart_all_miners()
             self.assertFalse(result["ok"])
             self.assertIn("add a miner", result["message"])
-            self.assertFalse(app._restart_all_running)
+            self.assertFalse(app._restart_running)
             controls = app.get_snapshot(0)["controls"]
             self.assertEqual(controls["status"], "idle")
             self.assertTrue(controls["restart_all_enabled"])
@@ -1606,10 +1606,10 @@ class SnapshotTests(unittest.TestCase):
             app._baseline_reset_running = True
             during_reset = app.restart_all_miners()
             self.assertFalse(during_reset["ok"])
-            self.assertFalse(app._restart_all_running)
+            self.assertFalse(app._restart_running)
 
             app._baseline_reset_running = False
-            app._restart_all_running = True
+            app._restart_running = True
             during_restart = app.reset_baseline()
             self.assertFalse(during_restart["ok"])
             self.assertFalse(app._baseline_reset_running)

@@ -346,6 +346,618 @@ class StartStopTests(unittest.TestCase):
         self.assertEqual(app.stop_autotuner(), {"ok": True})
 
 
+class WorkerHandoffTests(unittest.TestCase):
+    ip = "192.0.2.1"
+    peer = "192.0.2.2"
+
+    def _active(self, ip):
+        app = TunerDashboard()
+        app.running = True
+        app.stop_event = threading.Event()
+        app._miner_stops[ip] = threading.Event()
+        app.threads = [_Thread(ip)]
+        return app
+
+    def _save(self, app, miner, mode="balanced", enabled=True):
+        row = {
+            "ip": miner["ip"],
+            "enabled": enabled,
+            "mode": mode,
+            "fields": {k: str(miner[k]) for k in ALL_AUTOTUNE_FIELDS},
+        }
+        return app.save_autotuner_settings([row])
+
+    def test_manual_commands_cannot_interrupt_worker_preparation(self):
+        for hot in (False, True):
+            miner = _gamma(self.ip, enabled=not hot)
+            roster = [miner, _gamma(self.peer)] if hot else [miner]
+            with (
+                self.subTest(hot=hot),
+                temp_config(roster),
+                mock.patch(
+                    "dashboard.restart_bitaxe", return_value="Restarting"
+                ) as restart,
+                mock.patch(
+                    "dashboard.reset_miners_to_baseline", return_value=0
+                ) as reset,
+            ):
+                app = self._active(self.peer) if hot else TunerDashboard()
+                rejected = []
+
+                def prepare(*args, app=app, rejected=rejected, **kwargs):
+                    rejected.append(app.restart_miner(self.ip)["ok"])
+                    rejected.append(app.reset_miner_baseline(self.ip)["ok"])
+                    return threading.Event(), _Thread(self.ip)
+
+                with mock.patch.object(app, "_miner_thread", side_effect=prepare):
+                    result = self._save(app, miner) if hot else app.start_autotuner()
+                self.assertTrue(result["ok"])
+                self.assertEqual(rejected, [False, False])
+                restart.assert_not_called()
+                reset.assert_not_called()
+                self.assertIn(self.ip, app._miner_stops)
+
+    def test_launch_waits_for_a_manual_request_before_saving_or_starting(self):
+        for hot in (False, True):
+            for reset in (False, True):
+                miner = _gamma(self.ip, enabled=not hot)
+                roster = [miner, _gamma(self.peer)] if hot else [miner]
+                with self.subTest(hot=hot, reset=reset), temp_config(roster):
+                    app = self._active(self.peer) if hot else TunerDashboard()
+                    action = app.reset_miner_baseline if reset else app.restart_miner
+                    target = "reset_miners_to_baseline" if reset else "restart_bitaxe"
+                    replies = []
+
+                    def launch(app=app, miner=miner, hot=hot):
+                        return self._save(app, miner) if hot else app.start_autotuner()
+
+                    def manual(
+                        *args,
+                        launch=launch,
+                        replies=replies,
+                        reset=reset,
+                        app=app,
+                        hot=hot,
+                        **kwargs,
+                    ):
+                        controls = app.get_snapshot(0)["controls"]
+                        if hot:
+                            self.assertEqual(controls["status"], "running")
+                        replies.append(launch()["ok"])
+                        return 0 if reset else f"{self.ip} -> Restarting"
+
+                    with mock.patch.object(
+                        app,
+                        "_miner_thread",
+                        return_value=(threading.Event(), _Thread(self.ip)),
+                    ) as prepare:
+                        with mock.patch.object(dashboard, target, side_effect=manual):
+                            self.assertTrue(action(self.ip)["ok"])
+                        self.assertEqual(replies, [False])
+                        prepare.assert_not_called()
+                        self.assertEqual(config.get_miners(), roster)
+                        self.assertTrue(launch()["ok"])
+                        prepare.assert_called_once()
+                    if hot:
+                        self.assertFalse(app._miner_stops[self.peer].is_set())
+
+    def test_single_reset_reserves_its_target_before_reading_the_roster(self):
+        with temp_config([_gamma(self.ip)]):
+            app = TunerDashboard()
+            deletions = []
+
+            def read_roster():
+                miners = config.get_miners()
+                # A delete races the reset after it has read the old address.
+                with mock.patch("dashboard.get_miners", config.get_miners):
+                    deletions.append(app.remove_miner_address(self.ip)["ok"])
+                return miners
+
+            with (
+                mock.patch("dashboard.get_miners", side_effect=read_roster),
+                mock.patch.object(app, "log_message"),
+                mock.patch(
+                    "dashboard.reset_miners_to_baseline", return_value=0
+                ) as reset,
+            ):
+                self.assertTrue(app.reset_miner_baseline(self.ip)["ok"])
+            self.assertEqual(deletions, [False])
+            self.assertEqual(reset.call_args.args[0], config.get_miners())
+            self.assertTrue(app.remove_miner_address(self.ip)["ok"])
+            with mock.patch.object(app, "_note_fresh_start") as note:
+                self.assertFalse(app.reset_miner_baseline(self.ip)["ok"])
+                note.assert_not_called()
+            self.assertFalse(app._baseline_reset_running)
+
+    def test_manual_restart_reserves_the_roster_but_not_pause(self):
+        roster = [_gamma(self.ip, enabled=False), _gamma(self.peer)]
+        with temp_config(roster):
+            app = self._active(self.peer)
+            peer_stop = app._miner_stops[self.peer]
+            held, release = threading.Event(), threading.Event()
+
+            def restart(ip):
+                held.set()
+                release.wait(3)
+                return f"{ip} -> Restarting"
+
+            with (
+                mock.patch("dashboard.restart_bitaxe", side_effect=restart),
+                mock.patch("dashboard.get_system_info", return_value=GAMMA_INFO),
+                mock.patch.object(app, "_miner_thread") as prepare,
+            ):
+                command = threading.Thread(target=app.restart_miner, args=(self.ip,))
+                command.start()
+                try:
+                    self.assertTrue(held.wait(1))
+                    edited = app.edit_miner(self.ip, "Moved", "192.0.2.3")
+                    removed = app.remove_miner_address(self.ip)
+                    self.assertFalse(edited["ok"])
+                    self.assertFalse(removed["ok"])
+                    self.assertEqual(config.get_miners(), roster)
+                    prepare.assert_not_called()
+                    self.assertEqual(
+                        app.get_snapshot(0)["controls"]["status"], "running"
+                    )
+                    with mock.patch("dashboard.threading.Thread", _InlineThread):
+                        self.assertTrue(app.stop_autotuner()["ok"])
+                    self.assertTrue(peer_stop.wait(1))
+                    self.assertTrue(command.is_alive())
+                finally:
+                    release.set()
+                    command.join(2)
+                self.assertFalse(command.is_alive())
+
+    def test_restart_reservation_is_released_after_a_failed_request(self):
+        with temp_config([_gamma(self.ip)]):
+            app = TunerDashboard()
+
+            def refused(ip):
+                controls = app.get_snapshot(0)["controls"]
+                self.assertEqual(controls["status"], "restarting")
+                self.assertFalse(controls["reset_enabled"])
+                self.assertFalse(controls["restart_all_enabled"])
+                self.assertFalse(app.restart_all_miners()["ok"])
+                self.assertFalse(app.reset_baseline()["ok"])
+                return f"Error restarting system at {ip}"
+
+            with (
+                mock.patch("dashboard.restart_bitaxe", side_effect=refused),
+                mock.patch("dashboard.restart_miners") as fleet_restart,
+                mock.patch("dashboard.reset_miners_to_baseline") as fleet_reset,
+            ):
+                self.assertFalse(app.restart_miner(self.ip)["ok"])
+                fleet_restart.assert_not_called()
+                fleet_reset.assert_not_called()
+            self.assertEqual(app.get_snapshot(0)["controls"]["status"], "idle")
+
+    def test_pause_and_close_cancel_a_start_before_workers_are_published(self):
+        for action in ("stop_autotuner", "_on_closing"):
+            with self.subTest(action=action), temp_config([_gamma(self.ip)]):
+                app = TunerDashboard()
+                thread = _Thread(self.ip)
+                thread.start = mock.Mock()
+
+                cancel = getattr(app, action)
+
+                def prepare(*args, cancel=cancel, worker=thread):
+                    cancel()
+                    return threading.Event(), worker
+
+                with mock.patch.object(app, "_miner_thread", side_effect=prepare):
+                    result = app.start_autotuner()
+                thread.start.assert_not_called()
+                self.assertFalse(result["ok"])
+                self.assertFalse(app.running)
+                self.assertFalse(app._start_pending)
+                self.assertEqual(app.threads, [])
+
+    def test_start_can_retry_after_config_read_fails_while_reaping(self):
+        with (
+            temp_config([_gamma(self.ip)]),
+            mock.patch("dashboard.local_ipv4", return_value=None),
+        ):
+            app = TunerDashboard()
+            app.load_rows()
+            draining = _Thread(self.ip)
+            # Alive at admission's reap, gone at its busy check and second reap.
+            draining.is_alive = mock.Mock(side_effect=[True, False, False])
+            app.threads = [draining]
+            with (
+                mock.patch(
+                    "dashboard.get_miner_status", return_value={"phase": "hold"}
+                ),
+                mock.patch("dashboard._publish_status") as publish,
+                mock.patch(
+                    "dashboard.get_miner_defaults", side_effect=OSError("config busy")
+                ),
+            ):
+                with self.assertRaisesRegex(OSError, "config busy"):
+                    app.start_autotuner()
+                publish.assert_called_once_with(self.ip, phase="stopped")
+
+            replacement = _Thread(self.ip)
+            with mock.patch.object(
+                app, "_miner_thread", return_value=(threading.Event(), replacement)
+            ):
+                self.assertTrue(app.start_autotuner()["ok"])
+            self.assertEqual(app.threads, [replacement])
+            self.assertFalse(app._start_pending)
+
+    def test_close_cancels_start_between_launches(self):
+        self._close_during_launch(hot=False, final=False)
+
+    def test_close_cancels_start_at_the_final_launch(self):
+        self._close_during_launch(hot=False, final=True)
+
+    def test_close_cancels_handoff_between_launches(self):
+        self._close_during_launch(hot=True, final=False)
+
+    def test_close_cancels_handoff_at_the_final_launch(self):
+        self._close_during_launch(hot=True, final=True)
+
+    def _close_during_launch(self, *, hot, final):
+        ips = [self.ip, self.peer]
+        # Keep a distinct existing worker for the handoff.
+        existing = "192.0.2.3"
+        roster = [_gamma(ip, enabled=not hot) for ip in ips]
+        if hot:
+            roster.append(_gamma(existing))
+        with temp_config(roster), mock.patch("dashboard.local_ipv4", return_value=None):
+            app = self._active(existing) if hot else TunerDashboard()
+            close = threading.Thread(target=app._on_closing)
+            prepare = app._miner_thread
+            attempted, launched, entered, late_entries = [], [], [], []
+            first_entered = threading.Event()
+            close_at = ips[-1] if final else ips[0]
+
+            def monitor(ip, *args, stop_event, **kwargs):
+                entered.append(ip)
+                if app._scan_cancel.is_set():
+                    late_entries.append(ip)
+                    return
+                if ip == ips[0]:
+                    first_entered.set()
+                stop_event.wait(2)
+
+            def intercept(miner, *args, **kwargs):
+                stop, thread = prepare(miner, *args, **kwargs)
+                ip = miner["ip"]
+                start = thread.start
+
+                def launch():
+                    attempted.append(ip)
+                    if ip == ips[0]:
+                        start()
+                        self.assertTrue(first_entered.wait(2))
+                    if ip == close_at:
+                        close.start()
+                        # Close has announced cancellation, but may still be
+                        # waiting for this in-flight Thread.start to return.
+                        self.assertTrue(app._scan_cancel.wait(2))
+                    if ip != ips[0]:
+                        start()
+                        # Force the entry decision before Close can obtain the
+                        # roster lock and signal this worker's stop event.
+                        thread.join(2)
+                        self.assertFalse(thread.is_alive())
+                    launched.append((thread, stop))
+
+                thread.start = launch
+                return stop, thread
+
+            with (
+                mock.patch.object(app, "_miner_thread", side_effect=intercept),
+                mock.patch("dashboard.monitor_and_adjust", side_effect=monitor),
+            ):
+                try:
+                    if hot:
+                        rows = [
+                            {
+                                "ip": miner["ip"],
+                                "enabled": True,
+                                "mode": "balanced",
+                                "fields": {
+                                    k: str(miner[k]) for k in ALL_AUTOTUNE_FIELDS
+                                },
+                            }
+                            for miner in roster[:2]
+                        ]
+                        result = app.save_autotuner_settings(rows)
+                    else:
+                        result = app.start_autotuner()
+                finally:
+                    if close.ident is not None:
+                        close.join(3)
+                    for thread, _ in launched:
+                        thread.join(3)
+
+            self.assertFalse(close.is_alive())
+            self.assertTrue(app._closed.is_set())
+            self.assertTrue(app.stop_event.is_set())
+            self.assertEqual(attempted, ips if final else ips[:1])
+            self.assertEqual(late_entries, [])
+            self.assertEqual(entered, ips[:1])
+            self.assertTrue(all(stop.is_set() for _, stop in launched))
+            self.assertTrue(all(not thread.is_alive() for thread, _ in launched))
+            self.assertCountEqual(
+                [thread.miner_ip for thread in app.threads],
+                attempted + ([existing] if hot else []),
+            )
+            self.assertFalse(app.running)
+            self.assertFalse(app._start_pending)
+            self.assertEqual(result["ok"], hot)  # Handoff settings were saved.
+            self.assertFalse(
+                any("Starting autotuning for" in m["text"] for m in app._log)
+            )
+            if hot:
+                self.assertTrue(all(miner["enabled"] for miner in config.get_miners()))
+                self.assertTrue(app._miner_stops[existing].is_set())
+            else:
+                self.assertIn("cancelled", result["notice"]["message"])
+
+    def test_snapshot_reaps_the_last_worker_before_start_returns(self):
+        with temp_config([_gamma(self.ip)]):
+            app = TunerDashboard()
+            worker = _Thread(self.ip, alive=False)
+            with (
+                mock.patch.object(
+                    app, "_miner_thread", return_value=(threading.Event(), worker)
+                ),
+                mock.patch.object(
+                    app._wake, "set", side_effect=lambda: app.get_snapshot(0)
+                ),
+            ):
+                self.assertTrue(app.start_autotuner()["ok"])
+            self.assertEqual(app.threads, [])
+            self.assertEqual(app.get_snapshot(0)["controls"]["status"], "idle")
+            self.assertFalse(app.running)
+            worker.alive = True
+            with mock.patch.object(
+                app, "_miner_thread", return_value=(threading.Event(), worker)
+            ):
+                self.assertTrue(app.start_autotuner()["ok"])
+            self.assertTrue(app.running)
+
+    def test_failed_start_stops_and_tracks_only_the_workers_that_launched(self):
+        with temp_config([_gamma(self.ip), _gamma(self.peer)]):
+            app = TunerDashboard()
+            first = _Thread(self.ip)
+            event = threading.Event()
+            second = _Thread(self.peer, alive=False)
+            second.start = mock.Mock(side_effect=RuntimeError("cannot start thread"))
+            with mock.patch.object(
+                app,
+                "_miner_thread",
+                side_effect=[(event, first), (threading.Event(), second)],
+            ):
+                result = app.start_autotuner()
+            self.assertFalse(result["ok"])
+            self.assertIn(self.peer, result["notice"]["message"])
+            self.assertTrue(event.is_set())
+            self.assertTrue(app.stop_event.is_set())
+            self.assertFalse(app.running)
+            self.assertFalse(app._start_pending)
+            self.assertEqual(app.threads, [first])
+            self.assertEqual(app.get_snapshot(0)["controls"]["status"], "stopping")
+            first.alive = False
+            self.assertEqual(app.get_snapshot(0)["controls"]["status"], "idle")
+
+    def test_pause_can_finish_when_the_join_thread_cannot_start(self):
+        with temp_config([_gamma(self.ip)]):
+            app = self._active(self.ip)
+            worker = app.threads[0]
+            with mock.patch.object(
+                threading.Thread,
+                "start",
+                side_effect=RuntimeError("cannot start thread"),
+            ):
+                self.assertTrue(app.stop_autotuner()["ok"])
+            self.assertTrue(app._miner_stops[self.ip].is_set())
+            self.assertEqual(app.get_snapshot(0)["controls"]["status"], "stopping")
+            worker.alive = False
+            self.assertEqual(app.get_snapshot(0)["controls"]["status"], "idle")
+
+    def test_failed_hot_start_keeps_the_saved_change_and_running_peer(self):
+        miner = _gamma(self.ip, enabled=False)
+        with temp_config([_gamma(self.peer), miner]):
+            app = self._active(self.peer)
+            attempted = _Thread(self.ip, alive=False)
+            attempted.start = mock.Mock(side_effect=OSError("cannot start thread"))
+            with mock.patch.object(
+                app, "_miner_thread", return_value=(threading.Event(), attempted)
+            ):
+                result = self._save(app, miner)
+            self.assertTrue(result["ok"])
+            self.assertTrue(config.get_miners()[1]["enabled"])
+            self.assertTrue(app.running)
+            self.assertEqual([t.miner_ip for t in app.threads], [self.peer])
+            self.assertNotIn(self.ip, app._miner_stops)
+            self.assertFalse(app._miner_stops[self.peer].is_set())
+            errors = [entry["text"] for entry in app._log if entry["level"] == "error"]
+            self.assertIn("Could not start tuning", errors[0])
+            self.assertFalse(any("Starting autotuning" in m["text"] for m in app._log))
+
+    def test_last_worker_exit_during_a_change_does_not_cancel_the_replacement(self):
+        miner = _gamma(self.ip)
+        for change in ("mode", "address", "disable"):
+            with self.subTest(change=change), temp_config([miner]):
+                app = self._active(self.ip)
+                old = app.threads[0]
+                signal = app._signal_miner_stop
+                destination = self.peer if change == "address" else self.ip
+                successor = _Thread(destination)
+                successor.start = mock.Mock()
+
+                def leave(ip, signal=signal, old=old, app=app):
+                    signal(ip)
+                    old.alive = False
+                    app.get_snapshot(0)
+
+                with (
+                    mock.patch.object(app, "_signal_miner_stop", side_effect=leave),
+                    mock.patch("dashboard.get_system_info", return_value=GAMMA_INFO),
+                    mock.patch.object(
+                        app,
+                        "_miner_thread",
+                        return_value=(threading.Event(), successor),
+                    ),
+                ):
+                    if change == "address":
+                        result = app.edit_miner(self.ip, "Moved", destination)
+                    else:
+                        result = self._save(
+                            app, miner, "efficiency", change != "disable"
+                        )
+                self.assertTrue(result["ok"])
+                if change == "disable":
+                    successor.start.assert_not_called()
+                    self.assertFalse(app.running)
+                else:
+                    successor.start.assert_called_once_with()
+                    self.assertTrue(app.running)
+                    self.assertEqual(app.threads, [successor])
+                    self.assertFalse(app._miner_stops[destination].is_set())
+
+    def test_concurrent_enables_leave_one_worker_that_pause_can_reach(self):
+        miner = _gamma(self.ip, enabled=False)
+        with temp_config([_gamma(self.peer), miner]):
+            app = self._active(self.peer)
+            prepared = threading.Event()
+            release = threading.Event()
+            events = []
+            results = []
+
+            def prepare(*args, **kwargs):
+                event = threading.Event()
+                events.append(event)
+                if len(events) == 1:
+                    prepared.set()
+                    release.wait(5)
+                return event, _Thread(self.ip)
+
+            def enable():
+                results.append(self._save(app, miner)["ok"])
+
+            first, second = (threading.Thread(target=enable) for _ in range(2))
+            with mock.patch.object(app, "_miner_thread", side_effect=prepare):
+                first.start()
+                try:
+                    self.assertTrue(prepared.wait(2))
+                    second.start()
+                    second.join(0.1)
+                finally:
+                    release.set()
+                    first.join(2)
+                second.join(2)
+            self.assertEqual(results, [True, True])
+            app._signal_all_stops()
+            self.assertEqual([event.is_set() for event in events], [True])
+            self.assertCountEqual(
+                [t.miner_ip for t in app.threads], [self.ip, self.peer]
+            )
+
+    def test_worker_exiting_between_liveness_checks_is_not_lost(self):
+        for stopping in (False, True):
+            with self.subTest(stopping=stopping), temp_config([_gamma(self.ip)]):
+                app = self._active(self.ip)
+                thread = app.threads[0]
+                thread.is_alive = mock.Mock(side_effect=[True, False, False, False])
+                app._stop_in_progress = stopping
+                with mock.patch.object(app, "_publish_stopped_phases") as publish:
+                    if stopping:
+                        app._finish_stop()
+                    app.get_snapshot(0)
+                    controls = app.get_snapshot(0)["controls"]
+                    self.assertEqual(controls["status"], "idle")
+                    publish.assert_any_call([thread])
+                    self.assertFalse(app.threads)
+
+    def test_pause_publishes_stopped_before_another_session_can_take_over(self):
+        with temp_config([_gamma(self.ip)]):
+            app = self._active(self.ip)
+            app.running = False
+            app._stop_in_progress = True
+            app.threads[0].alive = False
+            phases = []
+            replacement = _Thread(self.ip)
+            replacement.start = lambda: phases.append("climb")
+
+            def publish(ip, *, phase):
+                # Start arrives after the old worker's last phase was checked.
+                app.start_autotuner()
+                phases.append(phase)
+
+            with (
+                mock.patch(
+                    "dashboard.get_miner_status", return_value={"phase": "hold"}
+                ),
+                mock.patch("dashboard._publish_status", side_effect=publish),
+                mock.patch.object(
+                    app, "_miner_thread", return_value=(threading.Event(), replacement)
+                ),
+            ):
+                app._finish_stop()
+                self.assertEqual(phases, ["stopped"])
+                self.assertTrue(app.start_autotuner()["ok"])
+                self.assertEqual(phases, ["stopped", "climb"])
+
+    def test_pause_during_a_mode_change_does_not_revive_the_session(self):
+        miner = _gamma(self.ip)
+        with temp_config([miner]):
+            app = self._active(self.ip)
+            old = app.threads[0]
+            new = _Thread(self.ip)
+            new.start = mock.Mock()
+
+            def prepare(*args, **kwargs):
+                old.alive = False
+                app.stop_autotuner()
+                return threading.Event(), new
+
+            with (
+                mock.patch.object(app, "_miner_thread", side_effect=prepare),
+                mock.patch("dashboard.threading.Thread", _InlineThread),
+            ):
+                self.assertTrue(self._save(app, miner, "efficiency")["ok"])
+            self.assertFalse(app.running)
+            self.assertTrue(app.stop_event.is_set())
+            new.start.assert_not_called()
+            self.assertFalse(app.threads)
+
+    def test_cancelled_replacement_waits_but_never_enters_the_monitor(self):
+        with temp_config([_gamma(self.ip)]):
+            app = TunerDashboard()
+            previous = _Thread(self.ip)
+            previous.join = mock.Mock()
+            with mock.patch("dashboard.monitor_and_adjust") as monitor:
+                event, worker = app._miner_thread(_gamma(self.ip), 5, 0, after=previous)
+                # A later replacement may already be queued behind this one.
+                previous.join.side_effect = event.set
+                worker.start()
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+                previous.join.assert_called_once_with()
+                monitor.assert_not_called()
+
+    def test_snapshot_cannot_reap_a_worker_before_start(self):
+        miner = _gamma(self.ip, enabled=False)
+        with temp_config([_gamma(self.peer), miner]):
+            app = self._active(self.peer)
+            new = _Thread(self.ip, alive=False)
+
+            def launch():
+                app.get_snapshot(0)
+                new.alive = True
+
+            new.start = launch
+            with mock.patch.object(
+                app, "_miner_thread", return_value=(threading.Event(), new)
+            ):
+                self.assertTrue(self._save(app, miner)["ok"])
+            self.assertIn(new, app.threads)
+
+
 class BaselineTests(unittest.TestCase):
     def test_a_second_reset_waits_for_the_first(self):
         app = TunerDashboard()
@@ -357,7 +969,7 @@ class BaselineTests(unittest.TestCase):
                 "Reset in Progress",
             )
             app._baseline_reset_running = False
-            app._restart_all_running = True
+            app._restart_running = True
             self.assertEqual(
                 app.reset_miner_baseline("10.0.0.8")["notice"]["title"],
                 "Restart in Progress",
@@ -1168,6 +1780,48 @@ class BackgroundTests(unittest.TestCase):
             event.set()
             check()
             patch.assert_not_called()
+
+    def test_overheat_recovery_stops_as_soon_as_close_is_requested(self):
+        ip = "192.0.2.1"
+        reply = dict(
+            GAMMA_INFO,
+            version="v2.15.3",
+            temp=44,
+            vrTemp=40,
+            power=12,
+            overheat_mode=1,
+        )
+        with (
+            temp_config([_gamma(ip)]),
+            mock.patch("dashboard.local_ipv4", return_value=None),
+            mock.patch("dashboard.patch_system", return_value=(True, "")) as patch,
+        ):
+            app = TunerDashboard()
+            app.load_rows()
+            app.running = True
+            stop = app._miner_stops[ip] = threading.Event()
+            app.threads = [_Thread(ip)]
+            results = [(ip, reply)]
+            app._clear_cooled_overheat(results)
+            patch.assert_called_once_with(ip, {"overheat_mode": 0})
+            patch.reset_mock()
+
+            close = threading.Thread(target=app._on_closing)
+            try:
+                # Let the poll take the recovery guard while Close is still
+                # waiting for the same lock to stop the worker.
+                with app._lock:
+                    close.start()
+                    self.assertTrue(app._close_requested.wait(2))
+                    self.assertFalse(app._closed.is_set())
+                    self.assertFalse(stop.is_set())
+                    app._clear_cooled_overheat(results)
+                    patch.assert_not_called()
+            finally:
+                close.join(2)
+            self.assertFalse(close.is_alive())
+            self.assertTrue(app._closed.is_set())
+            self.assertTrue(stop.is_set())
 
     def test_a_miner_removed_while_its_flag_is_checked_is_left_alone(self):
         app = TunerDashboard()
