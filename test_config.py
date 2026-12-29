@@ -135,6 +135,16 @@ class MinerListTests(TempConfigCase):
         self.assertEqual(config.get_miner_defaults("10.0.0.2")["nickname"], "two")
         self.assertEqual(config.get_miner_defaults("10.0.0.9"), {})
 
+    def test_remove_reports_the_saved_result_without_relying_on_a_console(self):
+        ip = "192.0.2.1"
+        self.save([(ip, "Alpha")])
+        with mock.patch("config.save_config", return_value=False):
+            self.assertIs(config.remove_miner(ip), False)
+        self.assertEqual(config.get_miner_defaults(ip)["nickname"], "Alpha")
+        with mock.patch("builtins.print", side_effect=BrokenPipeError):
+            self.assertIs(config.remove_miner(ip), True)
+        self.assertEqual(config.get_miners(), [])
+
     def test_adding_twice_and_removing_an_unknown_miner_change_nothing(self):
         self.save([("10.0.0.1", "one")])
         before = config.load_config()

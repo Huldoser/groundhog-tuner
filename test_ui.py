@@ -49,9 +49,9 @@ class SettingsBrowserTests(unittest.TestCase):
         self.enterContext(
             mock.patch.object(dashboard, "local_ipv4", return_value="192.0.2.1")
         )
-        app = dashboard.TunerDashboard()
-        app._rows = [dashboard.blank_miner_row(m["nickname"], m["ip"]) for m in miners]
-        bridge = dashboard.DashboardApi(app)
+        self.app = dashboard.TunerDashboard()
+        self.app.load_rows()
+        bridge = dashboard.DashboardApi(self.app)
         page = self.page = self.browser.new_page(offline=True)
         self.addCleanup(page.close)
         page.set_default_timeout(3000)
@@ -74,6 +74,45 @@ class SettingsBrowserTests(unittest.TestCase):
 
     def select(self, index):
         self.page.locator("#tuner-list button").nth(index).click()
+
+    def test_fleet_confirmation_keeps_the_roster_from_before_the_prompt(self):
+        p = self.page
+        bridge = dashboard.DashboardApi(self.app)
+        launches = []
+
+        def command(method, *args):
+            with mock.patch.object(
+                dashboard.threading.Thread, "start", side_effect=RuntimeError("refused")
+            ) as start:
+                result = getattr(bridge, method)(*args)
+                launches.append(start.call_count)
+                return result
+
+        p.expose_function("fleetCommand", command)
+        p.evaluate("""() => {
+            for (const method of ["reset_baseline", "restart_all_miners"]) {
+                window.pywebview.api[method] = (...args) => fleetCommand(method, ...args);
+            }
+        }""")
+        for button in ("#reset", "#restart-all"):
+            with self.subTest(button=button):
+                p.click("#settings-open")
+                p.click(button)
+                p.wait_for_selector("#confirm-ok")
+                # A new row at the same address, even with the same board.
+                saved = config.load_config()
+                previous = saved["miners"].pop()
+                config.save_config(saved)
+                saved["miners"].append(previous)
+                config.save_config(saved)
+                self.app.load_rows()
+                p.evaluate("poll()")
+                p.click("#confirm-ok")
+                p.wait_for_selector("#notice")
+                message = p.inner_text("#notice-message")
+                p.click("#notice-ok")
+                self.assertEqual(launches[-1], 0)
+                self.assertIn("changed", message)
 
     def test_partial_history_draws_only_miners_with_recorded_points(self):
         saved = config.load_config()
@@ -167,6 +206,288 @@ class SettingsBrowserTests(unittest.TestCase):
         p.evaluate("replies.shift()()")
         p.wait_for_selector("#edit", state="hidden")
         self.assertEqual(config.get_miner_defaults("192.0.2.2")["nickname"], "Second")
+
+    def replace_saved_row(self, ip):
+        # Even an identical record at the same address has a new row identity.
+        saved = config.load_config()
+        self.assertTrue(config.remove_miner(ip))
+        self.assertTrue(config.save_config(saved))
+        self.app.load_rows()
+
+    def defer_command_with_peer_menu(self, action="remove", *, replaced=False):
+        p = self.page
+        method = {
+            "remove": "remove_miner_address",
+            "restart": "restart_miner",
+            "reset-miner": "reset_miner_baseline",
+        }[action]
+        command = getattr(dashboard.DashboardApi(self.app), method)
+        launches = []
+
+        def run_command(*args):
+            with mock.patch.object(
+                dashboard.threading.Thread, "start", side_effect=RuntimeError("refused")
+            ) as start:
+                result = command(*args)
+                launches.append(start.call_count)
+                return result
+
+        p.expose_function("rowCommand", run_command)
+        p.evaluate(
+            """method => {
+            pywebview.api[method] = async (...args) => {
+                const result = await rowCommand(...args);
+                return new Promise(resolve => {
+                    window.finishCommand = () => { resolve(result); return result; };
+                });
+            };
+        }""",
+            method,
+        )
+        ip = "192.0.2.1"
+        p.locator(f'#miner-body tr[data-ip="{ip}"] td').first.click(button="right")
+        p.click(f'[data-menu="{action}"]')
+        if replaced:
+            self.replace_saved_row(ip)
+        p.click("#confirm-ok")
+        p.wait_for_function("() => !!window.finishCommand")
+        self.assertEqual(launches, [0])
+        p.locator('#miner-body tr[data-ip="192.0.2.2"] td').first.click(button="right")
+        self.assertFalse(p.is_visible("#notice"))
+        self.assertTrue(p.is_visible("#row-menu"))
+        result = p.evaluate("finishCommand()")
+        self.assertEqual(result["ok"], not replaced)
+        if replaced:
+            p.wait_for_selector("#notice")
+            expected = "not found or changed" if action == "remove" else "changed"
+            self.assertIn(expected, p.inner_text("#notice-message"))
+            p.wait_for_function("() => !polling")
+
+    def test_a_late_removal_reply_does_not_clear_the_next_row_menu(self):
+        p = self.page
+        self.defer_command_with_peer_menu()
+        self.assertEqual(config.get_miner_defaults("192.0.2.1"), {})
+        p.wait_for_selector('#miner-body tr[data-ip="192.0.2.1"]', state="detached")
+        self.assertTrue(p.is_visible("#row-menu"))
+        self.assertEqual(p.locator("#miner-body tr.selected").count(), 1)
+        p.click('[data-menu="edit"]')
+        self.assertEqual(p.input_value("#edit-name"), "Bravo")
+
+    def check_refused_command_preserves_peer(self, action, key):
+        p = self.page
+        before = config.load_config()
+        self.defer_command_with_peer_menu(action, replaced=True)
+        self.assertEqual(config.load_config(), before)
+        self.assertTrue(p.is_visible("#row-menu"))
+        p.keyboard.press(key)
+        self.assertFalse(p.is_visible("#notice"))
+        self.assertTrue(p.is_visible("#row-menu"))
+        p.click('[data-menu="edit"]')
+        self.assertTrue(p.is_visible("#edit"), p.text_content("#notice-title"))
+        self.assertEqual(p.input_value("#edit-ip"), "192.0.2.2")
+        self.assertEqual(p.input_value("#edit-name"), "Bravo")
+        p.evaluate("() => { pywebview.api.edit_miner = saveEdit; }")
+        p.fill("#edit-name", "Edited Bravo")
+        p.click("#edit-submit")
+        p.wait_for_selector("#edit", state="hidden")
+        before["miners"][1]["nickname"] = "Edited Bravo"
+        self.assertEqual(config.load_config(), before)
+
+    def test_enter_dismisses_refused_removal_without_clearing_peer_menu(self):
+        self.check_refused_command_preserves_peer("remove", "Enter")
+
+    def test_escape_dismisses_refused_removal_without_clearing_peer_menu(self):
+        self.check_refused_command_preserves_peer("remove", "Escape")
+
+    def test_a_late_restart_refusal_keeps_the_peer_menu_usable(self):
+        self.check_refused_command_preserves_peer("restart", "Enter")
+
+    def test_a_late_reset_refusal_keeps_the_peer_menu_usable(self):
+        self.check_refused_command_preserves_peer("reset-miner", "Escape")
+
+    def check_pointer_dismissal_preserves_peer_menu(self, target):
+        p = self.page
+        self.defer_command_with_peer_menu(replaced=True)
+        point = p.evaluate(
+            """target => {
+                const menu = document.querySelector("#row-menu");
+                const item = menu.querySelector('[data-menu="edit"]');
+                const ok = document.querySelector("#notice-ok").getBoundingClientRect();
+                const {x, y} = target === "ok"
+                    ? {x: ok.x + ok.width / 2, y: ok.y + ok.height / 2}
+                    : {x: ok.x + ok.width / 2, y: 80};
+                const rect = item.getBoundingClientRect();
+                menu.style.left = `${menu.offsetLeft + x - rect.x - rect.width / 2}px`;
+                menu.style.top = `${menu.offsetTop + y - rect.y - rect.height / 2}px`;
+                const moved = item.getBoundingClientRect();
+                const dialog = document.querySelector("#notice .dialog").getBoundingClientRect();
+                return {x, y, overlaps: x > moved.left && x < moved.right &&
+                    y > moved.top && y < moved.bottom, aboveDialog: y < dialog.top};
+            }""",
+            target,
+        )
+        self.assertTrue(point["overlaps"])
+        if target == "backdrop":
+            self.assertTrue(point["aboveDialog"])
+        p.mouse.click(point["x"], point["y"])
+        self.assertFalse(p.is_visible("#edit"), "Notice click activated the peer Edit")
+        self.assertFalse(p.is_visible("#notice"))
+        self.assertTrue(p.is_visible("#row-menu"))
+        self.assertEqual(
+            p.get_attribute("#miner-body tr.selected", "data-ip"), "192.0.2.2"
+        )
+        p.mouse.click(point["x"], point["y"])
+        self.assertTrue(p.is_visible("#edit"))
+        self.assertEqual(p.input_value("#edit-ip"), "192.0.2.2")
+        self.assertEqual(p.input_value("#edit-name"), "Bravo")
+
+    def test_notice_ok_owns_pointer_over_peer_menu(self):
+        self.check_pointer_dismissal_preserves_peer_menu("ok")
+
+    def test_notice_backdrop_owns_pointer_over_peer_menu(self):
+        self.check_pointer_dismissal_preserves_peer_menu("backdrop")
+
+    def test_notice_contains_keyboard_focus_over_peer_menu(self):
+        p = self.page
+        self.defer_command_with_peer_menu(replaced=True)
+        for key in ("Shift+Tab", "Tab"):
+            p.keyboard.press(key)
+            self.assertEqual(p.evaluate("document.activeElement.id"), "notice-ok")
+        p.keyboard.press("Enter")
+        self.assertFalse(p.is_visible("#notice"))
+        self.assertFalse(p.is_visible("#edit"))
+        self.assertTrue(p.is_visible("#row-menu"))
+        p.click('[data-menu="edit"]')
+        self.assertEqual(p.input_value("#edit-ip"), "192.0.2.2")
+
+    def test_notice_owns_escape_and_pointer_over_settings_menu(self):
+        p = self.page
+        p.click("#settings-open")
+        p.evaluate('showNotice({message: "A delayed refusal"})')
+        p.keyboard.press("Escape")
+        self.assertFalse(p.is_visible("#notice"))
+        self.assertTrue(p.is_visible("#settings-menu"))
+
+        item = p.locator("#restart-all").bounding_box()
+        p.evaluate('showNotice({message: "A delayed refusal"})')
+        p.mouse.click(item["x"] + item["width"] / 2, item["y"] + item["height"] / 2)
+        self.assertFalse(p.is_visible("#confirm"))
+        self.assertFalse(p.is_visible("#notice"))
+        self.assertTrue(p.is_visible("#settings-menu"))
+        p.click("#restart-all")
+        self.assertTrue(p.is_visible("#confirm"))
+
+    def test_peer_menu_expires_under_a_refused_removal_notice(self):
+        p = self.page
+        self.defer_command_with_peer_menu(replaced=True)
+        self.assertTrue(p.is_visible("#row-menu"))
+        self.replace_saved_row("192.0.2.2")
+        p.evaluate("poll()")
+        self.assertTrue(p.is_visible("#notice"))
+        self.assertFalse(p.is_visible("#row-menu"))
+        p.keyboard.press("Enter")
+        self.assertFalse(p.is_visible("#notice"))
+        self.assertEqual(p.locator("#miner-body tr.selected").count(), 0)
+
+    def test_a_row_menu_cannot_follow_an_address_to_its_next_owner(self):
+        p = self.page
+        ip = "192.0.2.1"
+        row = p.locator(f'#miner-body tr[data-ip="{ip}"] td').first
+        row.click(button="right")
+        config.update_miner("192.0.2.2", {"nickname": "Renamed peer"})
+        self.app.load_rows()
+        p.evaluate("poll()")
+        self.assertTrue(p.is_visible("#row-menu"))
+        self.assertEqual(p.locator("#miner-body tr.selected").count(), 1)
+
+        saved = config.load_config()
+        self.assertTrue(config.remove_miner(ip))
+        self.assertTrue(config.save_config(saved))
+        self.app.load_rows()
+        p.evaluate("poll()")
+        self.assertFalse(p.is_visible("#row-menu"))
+        self.assertEqual(p.locator("#miner-body tr.selected").count(), 0)
+
+        row.click(button="right")
+        self.assertTrue(p.is_visible("#row-menu"))
+        self.assertTrue(config.remove_miner(ip))
+        self.app.load_rows()
+        p.evaluate("poll()")
+        self.assertFalse(p.is_visible("#row-menu"))
+        self.assertEqual(p.locator("#miner-body tr.selected").count(), 0)
+
+    def test_reset_prompt_keeps_the_nickname_and_stock_clocks_literal(self):
+        ip = "192.0.2.4"
+        name = "Rig $& {board} {stock}"
+        self.assertTrue(self.app.edit_miner(ip, name, ip)["ok"])
+        p = self.page
+        p.evaluate("poll()")
+        p.locator(f'#miner-body tr[data-ip="{ip}"] td').first.click(button="right")
+        p.click('[data-menu="reset-miner"]')
+        board = boards.board_named("402")
+        expected = dashboard.MINER_BASELINE_PROMPT.format(
+            miner=f"{name} ({ip})", board=board.name, stock=dashboard.stock_text(board)
+        )
+        self.assertEqual(p.text_content("#confirm-message"), expected)
+        p.keyboard.press("Escape")
+
+    def test_open_row_actions_expire_when_an_address_moves_away_and_back(self):
+        p = self.page
+        bridge = dashboard.DashboardApi(self.app)
+        other = "192.0.2.9"
+        self.enterContext(
+            mock.patch.object(
+                dashboard,
+                "get_system_info",
+                return_value={"ASICModel": "BM1370", "boardVersion": "601"},
+            )
+        )
+        restart = self.enterContext(
+            mock.patch.object(dashboard, "restart_bitaxe", return_value="Restarting")
+        )
+        reset = self.enterContext(
+            mock.patch.object(dashboard, "reset_miners_to_baseline", return_value=0)
+        )
+        actions = {
+            "edit": "edit_miner",
+            "restart": "restart_miner",
+            "reset-miner": "reset_miner_baseline",
+            "remove": "remove_miner_address",
+        }
+        for action, method in actions.items():
+            with self.subTest(action=action):
+                ip = "192.0.2.2" if action == "edit" else "192.0.2.1"
+                name = config.get_miner_defaults(ip)["nickname"]
+                p.expose_function(method, getattr(bridge, method))
+                p.evaluate(
+                    """method => {
+                    window.reply = null;
+                    pywebview.api[method] = async (...args) => (window.reply = await window[method](...args));
+                }""",
+                    method,
+                )
+                p.locator(f'#miner-body tr[data-ip="{ip}"] td').first.click(
+                    button="right"
+                )
+                p.click(f'[data-menu="{action}"]')
+                if action == "edit":
+                    p.fill("#edit-name", "Stale draft")
+                else:
+                    self.assertIn(name, p.inner_text("#confirm-message"))
+                self.assertTrue(self.app.edit_miner(ip, name, other)["ok"])
+                self.assertTrue(self.app.edit_miner(other, name, ip)["ok"])
+                p.evaluate("poll()")
+                p.click("#edit-submit" if action == "edit" else "#confirm-ok")
+                p.wait_for_function("() => !!window.reply")
+                message = p.inner_text(
+                    "#edit-error" if action == "edit" else "#notice-message"
+                )
+                p.keyboard.press("Escape")
+                self.assertFalse(p.evaluate("reply.ok"))
+                self.assertIn("changed", message)
+                self.assertEqual(config.get_miner_defaults(ip)["nickname"], name)
+        restart.assert_not_called()
+        reset.assert_not_called()
 
     def test_retyping_watts_preserves_enabled_even_across_rows(self):
         p = self.page

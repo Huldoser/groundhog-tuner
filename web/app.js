@@ -59,6 +59,8 @@ function openModal(id) {
 function closeModal(id) {
   if (id === "edit") editSession = null;
   $(id).hidden = true;
+  // A delayed reply can show a notice over a different miner's menu.
+  if (id === "notice" && !$("row-menu").hidden) return;
   clearSelection();
 }
 
@@ -110,7 +112,7 @@ function hideMenu() {
 }
 
 function hideMenuOnAway(event) {
-  if (event.target.closest("#row-menu")) return;
+  if (event.target.closest("#row-menu, #notice")) return;
   hideMenu();
 }
 
@@ -121,7 +123,7 @@ function hideSettingsMenu() {
 }
 
 function hideSettingsOnAway(event) {
-  if (event.target.closest("#settings-menu") || event.target.closest("#settings-open")) return;
+  if (event.target.closest("#settings-menu, #settings-open, #notice")) return;
   hideSettingsMenu();
 }
 
@@ -550,6 +552,15 @@ function renderFleet(fleet, miners) {
 let configErrorShown = false;
 
 function applySnapshot(snapshot) {
+  // Never carry a selection or its open menu over to a replacement at the same IP.
+  if (selectedIp) {
+    const selected = selectedMiner();
+    const next = (snapshot.miners || []).find((row) => row.ip === selectedIp);
+    if (!selected || !next || next.row_id !== selected.row_id) {
+      selectedIp = "";
+      hideMenu();
+    }
+  }
   lastSnapshot = snapshot;
   if (snapshot.config_error && !configErrorShown) {
     configErrorShown = true;
@@ -560,9 +571,6 @@ function applySnapshot(snapshot) {
     });
   }
   applyControls(snapshot.controls || lastSnapshot.controls);
-  if (selectedIp && !(snapshot.miners || []).some((miner) => miner.ip === selectedIp)) {
-    selectedIp = "";
-  }
   renderTable(snapshot.miners || []);
   appendLog(snapshot.log || []);
   syncScan(snapshot.scan);
@@ -626,6 +634,7 @@ async function onRun() {
 async function restartAll() {
   const bridge = api();
   if (!bridge) return;
+  const rowIds = lastSnapshot.miners.map((row) => row.row_id);
   const yes = await confirmAction({
     title: "Restart All Miners",
     message: "Restart every saved miner?",
@@ -633,7 +642,7 @@ async function restartAll() {
     danger: true,
   });
   if (!yes) return;
-  const result = await bridge.restart_all_miners();
+  const result = await bridge.restart_all_miners(rowIds);
   if (result && result.notice) showNotice(result.notice);
   poll();
 }
@@ -641,6 +650,7 @@ async function restartAll() {
 async function onReset() {
   const bridge = api();
   if (!bridge) return;
+  const rowIds = lastSnapshot.miners.map((row) => row.row_id);
   const prompt = (lastSnapshot.prompts && lastSnapshot.prompts.baseline) || FALLBACK_PROMPT;
   const yes = await confirmAction({
     title: "Reset All to Baseline",
@@ -649,7 +659,7 @@ async function onReset() {
     danger: true,
   });
   if (!yes) return;
-  const result = await bridge.reset_baseline();
+  const result = await bridge.reset_baseline(rowIds);
   if (result && result.notice) showNotice(result.notice);
   poll();
 }
@@ -711,9 +721,8 @@ async function removeSelected() {
     danger: true,
   });
   if (!yes) return;
-  const result = await bridge.remove_miner_address(miner.ip);
+  const result = await bridge.remove_miner_address(miner.ip, miner.row_id);
   if (result && !result.ok && result.notice) showNotice(result.notice);
-  if (result && result.ok) selectedIp = "";
   poll();
 }
 
@@ -773,7 +782,7 @@ function openEdit() {
   const miner = requireSelection("Please select a miner first.");
   if (!miner) return;
   // The same address can be reopened before a previous save returns.
-  editSession = { ip: miner.ip };
+  editSession = { ip: miner.ip, rowId: miner.row_id };
   $("edit-name").value = miner.name === "-" ? "" : miner.name;
   $("edit-ip").value = miner.ip;
   $("edit-repasted").value = miner.repasted_on || "";
@@ -796,7 +805,9 @@ async function submitEdit(event) {
   button.textContent = newIp !== session.ip ? "Checking board..." : "Save";
   setFormError("edit-error", "");
   try {
-    const result = await bridge.edit_miner(session.ip, $("edit-name").value, newIp, $("edit-repasted").value);
+    const result = await bridge.edit_miner(
+      session.ip, $("edit-name").value, newIp, $("edit-repasted").value, session.rowId,
+    );
     if (!result.ok) {
       if (session === editSession) setFormError("edit-error", result.message);
       return;
@@ -823,7 +834,7 @@ async function restartSelected() {
     danger: true,
   });
   if (!yes) return;
-  const result = await bridge.restart_miner(miner.ip);
+  const result = await bridge.restart_miner(miner.ip, miner.row_id);
   if (result && result.notice) showNotice(result.notice);
   poll();
 }
@@ -834,17 +845,20 @@ async function resetSelected() {
   const bridge = api();
   if (!miner || !bridge) return;
   const template = (lastSnapshot.prompts && lastSnapshot.prompts.miner_baseline) || FALLBACK_MINER_PROMPT;
+  const fields = {
+    miner: `${miner.name} (${miner.ip})`,
+    board: miner.board || "Gamma 601",
+    stock: miner.stock || "525 MHz / 1150 mV",
+  };
   const yes = await confirmAction({
     title: "Reset Miner to Baseline",
-    message: template
-      .replace("{miner}", `${miner.name} (${miner.ip})`)
-      .replace("{board}", miner.board || "Gamma 601")
-      .replace("{stock}", miner.stock || "525 MHz / 1150 mV"),
+    // Format only the template, never placeholders or $ sequences in a nickname.
+    message: template.replace(/\{(miner|board|stock)\}/g, (_, key) => fields[key]),
     confirmLabel: "Reset",
     danger: true,
   });
   if (!yes) return;
-  const result = await bridge.reset_miner_baseline(miner.ip);
+  const result = await bridge.reset_miner_baseline(miner.ip, miner.row_id);
   if (result && result.notice) showNotice(result.notice);
   poll();
 }
@@ -1230,6 +1244,7 @@ function bind() {
   });
 
   $("settings-menu").addEventListener("click", (event) => {
+    if (!$("notice").hidden) return;
     const button = event.target.closest("button");
     if (!button || button.disabled) return;
     const action = button.getAttribute("data-settings");
@@ -1242,6 +1257,7 @@ function bind() {
   });
 
   $("row-menu").addEventListener("click", (event) => {
+    if (!$("notice").hidden) return;
     const action = event.target.getAttribute("data-menu");
     if (action === "edit") openEdit();
     if (action === "restart") restartSelected();
@@ -1278,6 +1294,19 @@ function bind() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (!$("notice").hidden) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeModal("notice");
+        return;
+      }
+      if (event.key === "Tab") {
+        // OK is the only focusable control in the notice.
+        event.preventDefault();
+        $("notice-ok").focus();
+        return;
+      }
+    }
     if (event.key === "Escape") {
       if (!$("settings-menu").hidden) {
         hideSettingsMenu();
@@ -1286,10 +1315,6 @@ function bind() {
       if (!$("row-menu").hidden) {
         hideMenu();
         clearSelection();
-        return;
-      }
-      if (!$("notice").hidden) {
-        closeModal("notice");
         return;
       }
       if (!$("confirm").hidden) {

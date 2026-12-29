@@ -1523,8 +1523,11 @@ class SnapshotTests(unittest.TestCase):
 
         with temp_config([first, second]):
             app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            row_id = api.get_snapshot()["miners"][1]["row_id"]
             with mock.patch("dashboard.reset_miners_to_baseline", fake_reset):
-                result = DashboardApi(app).reset_miner_baseline("10.0.0.9")
+                result = api.reset_miner_baseline("10.0.0.9", row_id)
         self.assertTrue(result["ok"])
         self.assertEqual(seen, ["10.0.0.9"])
         self.assertIn("Beta", result["message"])
@@ -1584,12 +1587,15 @@ class SnapshotTests(unittest.TestCase):
 
         with temp_config([first, second]):
             app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            row_ids = [row["row_id"] for row in api.get_snapshot()["miners"]]
             with (
                 mock.patch("dashboard.restart_miners", fake_restart),
                 _join_fleet_workers(),
             ):
                 try:
-                    result = DashboardApi(app).restart_all_miners()
+                    result = api.restart_all_miners(row_ids)
                     self.assertTrue(result["ok"])
                     self.assertNotIn("notice", result)
                     self.assertTrue(called.wait(5))
