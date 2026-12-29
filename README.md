@@ -185,6 +185,8 @@ On first start the app asks four questions:
 
 After setup, **Scan Network** finds the miners on your subnet. To check just one miner, enter its address as both the starting and ending IP. **AutoTuner Settings** shows each miner's mode and limits. **Start Autotuner** starts tuning.
 
+If a miner changes IP, right-click its row and choose **Edit Miner Settings**. The app checks the board at the new address. If a scan or another edit has already added that address, the change won't be saved. If you're switching boards, pause tuning first. The saved limits carry over, so review them before resuming. A different experimental board version needs confirmation on the next Start.
+
 ### Monitor or tune
 
 Opening the dashboard starts **read-only monitoring**. It reports an overheat trip without clearing it. **Start Autotuner** lets the tuner adjust and recover selected miners. **Pause tuning** stops further adjustments but leaves the current clocks and fan settings in place. Restart and Reset to Baseline are separate commands.

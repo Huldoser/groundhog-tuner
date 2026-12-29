@@ -59,6 +59,7 @@ class SettingsBrowserTests(unittest.TestCase):
         page.on("pageerror", lambda exc: self.errors.append(str(exc)))
         page.expose_function("readTuner", bridge.get_autotuner_settings)
         page.expose_function("saveTuner", bridge.save_autotuner_settings)
+        page.expose_function("saveEdit", bridge.edit_miner)
         page.expose_function("snapshot", bridge.get_snapshot)
         page.expose_function("readHistory", bridge.get_history)
         page.goto(Path(__file__).with_name("web").joinpath("index.html").as_uri())
@@ -127,6 +128,45 @@ class SettingsBrowserTests(unittest.TestCase):
         )
         self.assertEqual(p.input_value("#history-miner"), "192.0.2.1")
         self.assertEqual(p.inner_text("#trend-title"), "Efficiency over time")
+
+    def test_late_edit_results_do_not_change_a_reopened_form(self):
+        p = self.page
+        p.evaluate("""() => {
+            window.replies = [];
+            window.pywebview.api.edit_miner = async (...args) => {
+                const result = await saveEdit(...args);
+                return new Promise(resolve => replies.push(() => resolve(result)));
+            };
+        }""")
+
+        def edit(ip):
+            p.locator(f'#miner-body tr[data-ip="{ip}"] td').first.click(button="right")
+            p.click('[data-menu="edit"]')
+
+        edit("192.0.2.1")
+        p.fill("#edit-ip", "192.0.2.2")  # Already saved: the first reply is an error.
+        p.click("#edit-submit")
+        p.wait_for_function("() => replies.length === 1")
+        p.keyboard.press("Escape")
+        edit("192.0.2.1")
+        p.fill("#edit-name", "First")
+        p.click("#edit-submit")
+        p.wait_for_function("() => replies.length === 2")
+        p.evaluate("replies.shift()()")
+        self.assertEqual(p.text_content("#edit-error"), "")
+        self.assertTrue(p.is_disabled("#edit-submit"))
+        p.click('button[data-close="edit"]')
+        edit("192.0.2.2")
+        p.fill("#edit-name", "Second")
+        p.evaluate("replies.shift()()")  # A late success must not dismiss this draft.
+        self.assertTrue(p.is_visible("#edit"))
+        self.assertEqual(p.input_value("#edit-name"), "Second")
+        self.assertEqual(config.get_miner_defaults("192.0.2.1")["nickname"], "First")
+        p.click("#edit-submit")
+        p.wait_for_function("() => replies.length === 1")
+        p.evaluate("replies.shift()()")
+        p.wait_for_selector("#edit", state="hidden")
+        self.assertEqual(config.get_miner_defaults("192.0.2.2")["nickname"], "Second")
 
     def test_retyping_watts_preserves_enabled_even_across_rows(self):
         p = self.page

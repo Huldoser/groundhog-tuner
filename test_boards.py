@@ -537,13 +537,14 @@ class DashboardBoardTests(unittest.TestCase):
                 asked = app.start_autotuner()
                 self.assertFalse(asked["ok"])
                 self.assertEqual(asked["confirm"]["title"], "Unverified Boards")
-                self.assertIn("Supra 402", asked["confirm"]["message"])
-                self.assertIn("supra", asked["confirm"]["message"])
+                self.assertIn(
+                    "10.0.0.2 (Supra 402, supra)", asked["confirm"]["message"]
+                )
                 self.assertIn("1.5", asked["confirm"]["message"])
                 self.assertEqual(started, [])
                 self.assertFalse(app.running)
 
-                result = app.start_autotuner(True)
+                result = app.start_autotuner(asked["confirm"]["token"])
                 self.assertTrue(result["ok"])
                 saved = {m["ip"]: m for m in config.get_miners()}
                 self.assertTrue(saved["10.0.0.2"]["experimental_ok"])
@@ -557,6 +558,141 @@ class DashboardBoardTests(unittest.TestCase):
                 again = app.start_autotuner()
                 self.assertTrue(again["ok"])
                 self._stop(app)
+
+    def test_start_confirmation_does_not_follow_an_edit(self):
+        old, new = "192.0.2.1", "192.0.2.2"
+        for when in ("while shown", "at confirmation save", "bare boolean"):
+            with (
+                self.subTest(when=when),
+                temp_config([_record(old, "supra", SUPRA_402)]),
+            ):
+                app = dashboard.TunerDashboard()
+                api = dashboard.DashboardApi(app)
+                asked = api.start_autotuner()["confirm"]
+                self.assertIn("Supra 402", asked["message"])
+
+                def change_at_save(mutator):
+                    # The same IP can have a different board by the time we save.
+                    config.update_miner(old, {"board": "403"})
+                    return config.modify_config(mutator)
+
+                with mock.patch("dashboard.monitor_and_adjust") as monitor:
+                    if when != "at confirmation save":
+                        with mock.patch(
+                            "dashboard.get_system_info",
+                            return_value=_info("403", "BM1368"),
+                        ):
+                            self.assertTrue(
+                                app.edit_miner(old, "replacement", new)["ok"]
+                            )
+                        stale = api.start_autotuner(
+                            True if when == "bare boolean" else asked["token"]
+                        )
+                    else:
+                        with mock.patch(
+                            "dashboard.modify_config", side_effect=change_at_save
+                        ):
+                            stale = api.start_autotuner(asked["token"])
+                    self._stop(app)
+                    self.assertFalse(stale["ok"])
+                    self.assertEqual(
+                        stale["notice"]["title"], "Start Confirmation Expired"
+                    )
+                    self.assertNotIn("experimental_ok", config.get_miners()[0])
+                    monitor.assert_not_called()
+
+                    fresh_ip = old if when == "at confirmation save" else new
+                    fresh = api.start_autotuner()["confirm"]
+                    self.assertIn(f"{fresh_ip} (Supra 403", fresh["message"])
+                    self.assertTrue(api.start_autotuner(fresh["token"])["ok"])
+                    self._stop(app)
+                    self.assertTrue(config.get_miners()[0]["experimental_ok"])
+                    monitor.assert_called_once()
+                    self.assertEqual(monitor.call_args.args[0], fresh_ip)
+
+    def test_start_confirmation_expires_for_an_identical_replacement(self):
+        ip, other = "192.0.2.1", "192.0.2.2"
+        for when in ("round trip", "re-add", "while creating prompt", "at save"):
+            original = _record(ip, "supra", SUPRA_402)
+            with self.subTest(when=when), temp_config([original]):
+                app = dashboard.TunerDashboard()
+                api = dashboard.DashboardApi(app)
+
+                def re_add(row=original):
+                    config.remove_miner(ip)
+                    config.modify_config(lambda saved: saved["miners"].append(row))
+
+                def replace_before_save(mutator, replace=re_add):
+                    replace()
+                    return config.modify_config(mutator)
+
+                def replace_during_preflight(message, level, replace=re_add):
+                    self.assertEqual(
+                        message, "Checking AutoTuner settings before starting..."
+                    )
+                    self.assertEqual(level, "info")
+                    replace()
+
+                with mock.patch("dashboard.monitor_and_adjust") as monitor:
+                    if when == "while creating prompt":
+                        with mock.patch.object(
+                            app, "log_message", side_effect=replace_during_preflight
+                        ):
+                            asked = api.start_autotuner()["confirm"]
+                    else:
+                        asked = api.start_autotuner()["confirm"]
+                    self.assertIn(f"{ip} (Supra 402, supra)", asked["message"])
+                    if when == "round trip":
+                        for src, dst, version in (
+                            (ip, other, "403"),
+                            (other, ip, "402"),
+                        ):
+                            with mock.patch(
+                                "dashboard.get_system_info",
+                                return_value=_info(version, "BM1368"),
+                            ):
+                                self.assertTrue(app.edit_miner(src, "supra", dst)["ok"])
+                            self.assertEqual(config.get_miners()[0]["board"], version)
+                    elif when == "re-add":
+                        re_add()
+                    self.assertEqual(config.get_miners(), [original])
+
+                    if when == "at save":
+                        with mock.patch(
+                            "dashboard.modify_config", side_effect=replace_before_save
+                        ):
+                            stale = api.start_autotuner(asked["token"])
+                    else:
+                        stale = api.start_autotuner(asked["token"])
+                    self._stop(app)
+                    self.assertFalse(stale["ok"])
+                    self.assertEqual(
+                        stale["notice"]["title"], "Start Confirmation Expired"
+                    )
+                    self.assertEqual(config.get_miners(), [original])
+                    monitor.assert_not_called()
+
+                    fresh = api.start_autotuner()["confirm"]
+                    self.assertEqual(fresh["message"], asked["message"])
+                    self.assertTrue(api.start_autotuner(fresh["token"])["ok"])
+                    self._stop(app)
+                    self.assertTrue(config.get_miners()[0]["experimental_ok"])
+                    monitor.assert_called_once()
+                    self.assertEqual(monitor.call_args.args[0], ip)
+
+    def test_start_confirmation_survives_an_unrelated_address_change(self):
+        ip, peer = "192.0.2.1", "192.0.2.2"
+        with temp_config(
+            [_record(ip, "supra", SUPRA_402), _record(peer, "gamma", boards.GAMMA_601)]
+        ):
+            app = dashboard.TunerDashboard()
+            prompt = app.start_autotuner()["confirm"]
+            config.remove_miner(peer)
+            with mock.patch("dashboard.monitor_and_adjust") as monitor:
+                self.assertTrue(app.start_autotuner(prompt["token"])["ok"])
+                self._stop(app)
+                monitor.assert_called_once()
+                self.assertEqual(monitor.call_args.args[0], ip)
 
     def test_miner_enabled_while_running_waits_for_the_confirmation(self):
         miner = _record("10.0.0.2", "supra", SUPRA_402)
@@ -628,6 +764,33 @@ class DashboardBoardTests(unittest.TestCase):
                 moved = app.edit_miner("10.0.0.1", "gamma", "10.0.0.9")
             self.assertTrue(moved["ok"])
             self.assertEqual(config.get_miners()[0]["board"], "402")
+
+    def test_edit_does_not_transfer_confirmation_to_another_board_version(self):
+        miner = _record("192.0.2.1", "supra", SUPRA_402)
+        miner["experimental_ok"] = True
+        with temp_config([miner]):
+            app = dashboard.TunerDashboard()
+            with mock.patch(
+                "dashboard.get_system_info", return_value=_info("402", "BM1368")
+            ):
+                self.assertTrue(app.edit_miner(miner["ip"], "A", "192.0.2.2")["ok"])
+            self.assertTrue(config.get_miners()[0]["experimental_ok"])
+
+            app.running = True
+            with (
+                mock.patch(
+                    "dashboard.get_system_info", return_value=_info("403", "BM1368")
+                ),
+                mock.patch("dashboard.monitor_and_adjust") as monitor,
+            ):
+                self.assertTrue(app.edit_miner("192.0.2.2", "B", "192.0.2.3")["ok"])
+                self._stop(app)
+                monitor.assert_not_called()
+                saved = config.get_miners()[0]
+                self.assertEqual(saved["board"], "403")
+                self.assertNotIn("experimental_ok", saved)
+                app.running = False
+                self.assertIn("Supra 403", app.start_autotuner()["confirm"]["message"])
 
     def test_prompts_and_limits_follow_the_fleet(self):
         gamma = _record("10.0.0.1", "gamma", boards.GAMMA_601)

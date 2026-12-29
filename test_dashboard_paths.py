@@ -316,8 +316,10 @@ class StartStopTests(unittest.TestCase):
         supra["enabled"] = True
         with temp_config([supra]):
             app = TunerDashboard()
+            asked = app.start_autotuner()["confirm"]
+            self.assertIn("Supra 402", asked["message"])
             with mock.patch("dashboard.modify_config", return_value=False):
-                result = app.start_autotuner(confirmed=True)
+                result = app.start_autotuner(confirmed=asked["token"])
         self.assertEqual(result["notice"]["title"], "Config file damaged")
 
     def test_a_stop_during_start_leaves_the_miners_stopped(self):
@@ -486,20 +488,242 @@ class MinerEditTests(unittest.TestCase):
                 self.assertEqual(
                     app.edit_miner("10.0.0.8", "A", "10.0.0.5")["message"], "No reply"
                 )
-            with mock.patch.object(app, "_apply_miner_edit", return_value=False):
+            with mock.patch("dashboard.modify_config", return_value=False):
                 result = app.edit_miner("10.0.0.8", "A", "10.0.0.8")
             self.assertEqual(result["notice"]["title"], "Config file damaged")
 
-    def test_an_edit_of_an_unknown_address_changes_nothing(self):
-        with temp_config([_gamma("10.0.0.8"), _gamma("10.0.0.9", "Beta")]):
+    def test_address_edit_rechecks_the_saved_list_after_the_probe(self):
+        old, peer, target = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        for action, message in (
+            ("discover", "already exists"),
+            ("remove", "not found"),
+            ("rename", "changed"),
+        ):
+            with self.subTest(action=action), temp_config([_gamma(old), _gamma(peer)]):
+                app = TunerDashboard()
+                stop = app._miner_stops[old] = threading.Event()
+                saved = []
+
+                def probe(ip, action=action, saved=saved):
+                    if action == "discover":
+                        config.add_miner("BM1370 601", ip, "New")
+                    elif action == "remove":
+                        config.remove_miner(old)
+                    else:
+                        config.update_miner(old, {"nickname": "Renamed"})
+                    saved.extend(config.get_miners())
+                    return GAMMA_INFO
+
+                with (
+                    mock.patch("dashboard.get_system_info", side_effect=probe),
+                    mock.patch.object(app, "_start_miners_if_running") as start,
+                ):
+                    result = app.edit_miner(old, "Late", target)
+                self.assertFalse(result["ok"])
+                self.assertIn(message, result["message"])
+                self.assertEqual(config.get_miners(), saved)
+                self.assertFalse(stop.is_set())
+                start.assert_not_called()
+
+    def test_an_identical_replacement_invalidates_an_in_flight_address_probe(self):
+        old, away, target = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        for replacement in ("move back", "re-add"):
+            with self.subTest(replacement=replacement), temp_config([_gamma(old)]):
+                app = TunerDashboard()
+                original = config.get_miners()[0]
+                new_stop = threading.Event()
+
+                def probe(
+                    ip,
+                    replacement=replacement,
+                    app=app,
+                    original=original,
+                    new_stop=new_stop,
+                ):
+                    if replacement == "move back":
+                        with mock.patch(
+                            "dashboard.get_system_info", return_value=GAMMA_INFO
+                        ):
+                            self.assertTrue(
+                                app.edit_miner(old, original["nickname"], away)["ok"]
+                            )
+                            self.assertTrue(
+                                app.edit_miner(away, original["nickname"], old)["ok"]
+                            )
+                    else:
+                        config.remove_miner(old)
+                        config.modify_config(
+                            lambda saved: saved["miners"].append(original)
+                        )
+                    self.assertEqual(config.get_miners(), [original])
+                    app._miner_stops[old] = new_stop
+                    return GAMMA_INFO
+
+                with (
+                    mock.patch("dashboard.get_system_info", side_effect=probe),
+                    mock.patch.object(app, "_start_miners_if_running") as start,
+                ):
+                    result = app.edit_miner(old, "Late", target)
+                self.assertFalse(result["ok"])
+                self.assertIn("changed", result["message"])
+                self.assertEqual(config.get_miners(), [original])
+                self.assertFalse(new_stop.is_set())
+                self.assertNotIn(mock.call([target]), start.call_args_list)
+
+    def test_only_the_first_edit_to_claim_an_address_starts_its_worker(self):
+        first, second, target = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        with temp_config([_gamma(first), _gamma(second)]):
             app = TunerDashboard()
+            app._miner_stops = {ip: threading.Event() for ip in (first, second)}
+
+            def probe(ip):
+                with mock.patch("dashboard.get_system_info", return_value=GAMMA_INFO):
+                    self.assertTrue(app.edit_miner(second, "Winner", ip)["ok"])
+                return GAMMA_INFO
+
+            with (
+                mock.patch("dashboard.get_system_info", side_effect=probe),
+                mock.patch.object(app, "_start_miners_if_running") as start,
+            ):
+                result = app.edit_miner(first, "Late", target)
+            self.assertFalse(result["ok"])
+            self.assertIn("already exists", result["message"])
+            self.assertEqual([m["ip"] for m in config.get_miners()], [first, target])
+            self.assertEqual(config.get_miner_defaults(target)["nickname"], "Winner")
+            self.assertFalse(app._miner_stops[first].is_set())
+            self.assertTrue(app._miner_stops[second].is_set())
+            start.assert_called_once_with([target])
+
+    def test_an_unrelated_address_change_does_not_invalidate_the_probe(self):
+        old, peer, target, moved = (f"192.0.2.{i}" for i in range(1, 5))
+        with temp_config([_gamma(old), _gamma(peer)]):
+            app = TunerDashboard()
+
+            def probe(ip):
+                with mock.patch("dashboard.get_system_info", return_value=GAMMA_INFO):
+                    self.assertTrue(app.edit_miner(peer, "Peer", moved)["ok"])
+                return GAMMA_INFO
+
+            with mock.patch("dashboard.get_system_info", side_effect=probe):
+                self.assertTrue(app.edit_miner(old, "Moved", target)["ok"])
+            self.assertEqual(
+                [miner["ip"] for miner in config.get_miners()], [target, moved]
+            )
+
+    def test_reusing_an_address_waits_for_the_previous_worker_to_be_signaled(self):
+        old, peer, target = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        with temp_config([_gamma(old), _gamma(peer)]):
+            app = TunerDashboard()
+            app.running = True
+            app.threads = [_Thread(old), _Thread(peer)]
+            app._miner_stops = {ip: threading.Event() for ip in (old, peer)}
+            old_stop = app._miner_stops[old]
+            first_saved = threading.Event()
+            first_signaled = threading.Event()
+            second_probed = threading.Event()
+            allow_signal = threading.Event()
+            allow_start = threading.Event()
+            signal = app._signal_miner_stop
+            start = app._start_miners_if_running
+            results = []
+
+            def probe(ip):
+                if ip == old:
+                    second_probed.set()
+                return GAMMA_INFO
+
+            def pause_stop(ip):
+                if ip == old:
+                    first_saved.set()
+                    allow_signal.wait()
+                signal(ip)
+
+            def pause_start(ips):
+                if ips == [target]:
+                    first_signaled.set()
+                    allow_start.wait()
+                start(ips)
+
+            def worker(miner, *args, **kwargs):
+                return threading.Event(), _Thread(miner["ip"])
+
+            def move(ip, destination):
+                results.append(app.edit_miner(ip, "Moved", destination))
+
+            with (
+                mock.patch("dashboard.get_system_info", side_effect=probe),
+                mock.patch.object(app, "_signal_miner_stop", side_effect=pause_stop),
+                mock.patch.object(
+                    app, "_start_miners_if_running", side_effect=pause_start
+                ),
+                mock.patch.object(app, "_miner_thread", side_effect=worker),
+            ):
+                first = threading.Thread(target=move, args=(old, target))
+                second = threading.Thread(target=move, args=(peer, old))
+                first.start()
+                try:
+                    self.assertTrue(first_saved.wait(2))
+                    # A settings reader must either wait or still see the old row.
+                    if config._config_lock.acquire(blocking=False):
+                        try:
+                            self.assertTrue(
+                                config.get_miner_defaults(old) or old_stop.is_set()
+                            )
+                        finally:
+                            config._config_lock.release()
+                    allow_signal.set()
+                    self.assertTrue(first_signaled.wait(2))
+                    self.assertTrue(old_stop.is_set())
+                    second.start()
+                    self.assertTrue(second_probed.wait(2))
+                finally:
+                    allow_signal.set()
+                    allow_start.set()
+                    first.join(timeout=2)
+                    if second.ident is not None:
+                        second.join(timeout=2)
+            self.assertEqual([r["ok"] for r in results], [True, True])
+            self.assertTrue(old_stop.is_set())
+            self.assertFalse(app._miner_stops[old].is_set())
+            self.assertFalse(app._miner_stops[target].is_set())
+            self.assertTrue(app._miner_stops[peer].is_set())
+
+    def test_a_refused_address_save_keeps_the_old_worker(self):
+        old = "192.0.2.1"
+        with temp_config([_gamma(old)]):
+            app = TunerDashboard()
+            stop = app._miner_stops[old] = threading.Event()
             before = config.load_config()
-            self.assertTrue(app._apply_miner_edit("10.0.0.7", "X", "10.0.0.7", "t"))
+            with (
+                mock.patch("dashboard.get_system_info", return_value=GAMMA_INFO),
+                mock.patch("config.save_config", return_value=False),
+                mock.patch.object(app, "_start_miners_if_running") as start,
+            ):
+                result = app.edit_miner(old, "New", "192.0.2.2")
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["notice"]["title"], "Config file damaged")
             self.assertEqual(config.load_config(), before)
-            with mock.patch("dashboard.modify_config", return_value=False):
-                self.assertFalse(
-                    app._apply_miner_edit("10.0.0.8", "X", "10.0.0.8", "t")
-                )
+            self.assertFalse(stop.is_set())
+            start.assert_not_called()
+
+    def test_edit_reports_file_errors_without_stopping_or_moving_the_miner(self):
+        old = "192.0.2.1"
+        for operation in ("dashboard.get_miners", "config.os.replace"):
+            with self.subTest(operation=operation), temp_config([_gamma(old)]):
+                app = TunerDashboard()
+                stop = app._miner_stops[old] = threading.Event()
+                before = config.load_config()
+                with (
+                    mock.patch("dashboard.get_system_info", return_value=GAMMA_INFO),
+                    mock.patch(operation, side_effect=PermissionError("file in use")),
+                    mock.patch.object(app, "_start_miners_if_running") as start,
+                ):
+                    result = DashboardApi(app).edit_miner(old, "New", "192.0.2.2")
+                self.assertFalse(result["ok"])
+                self.assertIn("config.json", result["message"])
+                self.assertEqual(config.load_config(), before)
+                self.assertFalse(stop.is_set())
+                start.assert_not_called()
 
     def test_a_miner_without_a_name_keeps_its_address_in_the_log(self):
         with temp_config([_gamma(nickname="")]):
