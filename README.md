@@ -191,6 +191,8 @@ If a miner changes IP, right-click its row and choose **Edit Miner Settings**. T
 
 Opening the dashboard starts **read-only monitoring**. It reports an overheat trip without clearing it. **Start Autotuner** lets the tuner adjust and recover selected miners. **Pause tuning** stops further adjustments but leaves the current clocks and fan settings in place. Restart and Reset to Baseline are separate commands.
 
+Pause tuning before restarting or resetting the whole list. You can restart or reset a single miner that isn't being tuned while the others keep running. Wait for the command to finish before starting, editing or deleting miners, or saving AutoTuner Settings. If the app says a miner is busy, your changes weren't saved. Try again when the command finishes.
+
 - **Best** sorts by all-time best difficulty, highest first. Hover for the full value. Sorting uses the full integer, not the rounded display.
 - **Odds/yr** estimates the chance of finding a solo block over a year at constant hashrate and network difficulty. Enable **Network difficulty** to see the estimate. A past best share doesn't change the odds.
 - **Activity** shows detailed tuning decisions. Click inside the log or focus it with Tab to scroll with the keyboard.

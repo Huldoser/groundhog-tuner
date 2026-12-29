@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from datetime import datetime
 from uuid import uuid4
 
@@ -1407,7 +1408,9 @@ class TunerDashboard:
 
     def __init__(self):
         self._lock = threading.RLock()
-        self._edit_lock = threading.Lock()
+        self._worker_lock = threading.Lock()
+        self._handoff = False
+        self._cancel_start = False
         self.running = False
         self.threads = []
         self.stop_event = None
@@ -1415,7 +1418,7 @@ class TunerDashboard:
         self._status_refresh_running = False
         self._stop_in_progress = False
         self._baseline_reset_running = False
-        self._restart_all_running = False
+        self._restart_running = False
         self._start_pending = False
         self._start_approval = None
         self._rows = []
@@ -1441,6 +1444,7 @@ class TunerDashboard:
         self._scan = None
         self._scan_cancel = threading.Event()
         self._scan_running = False
+        self._close_requested = threading.Event()
         self._closed = threading.Event()
         self._wake = threading.Event()
         self._window = None
@@ -1489,13 +1493,19 @@ class TunerDashboard:
             pass
 
     def _on_closing(self):
-        self._closed.set()
+        # Cancel admission immediately, even if a worker launch is in flight.
+        # Commit shutdown with the same lock that starts and tracks workers.
+        self._close_requested.set()
         self._scan_cancel.set()
+        with self._lock:
+            self.running = False
+            self._signal_all_stops()
+            self._closed.set()
+            threads = list(self.threads)
         self._wake.set()
-        self._signal_all_stops()
         # Tuner threads are daemons. Join them so a confirmed setpoint is written
         # before the process exits. Each join uses the same budget as Stop.
-        for thread in list(self.threads):
+        for thread in threads:
             thread.join(timeout=12)
 
     def start_background(self):
@@ -1724,6 +1734,40 @@ class TunerDashboard:
                     "warning",
                 )
 
+    @contextmanager
+    def _worker_change(self, *, starting=False):
+        """Serialize roster changes, never Pause or a board probe.
+
+        A snapshot can reap the last worker during a planned replacement.
+        Keep the session open until the replacement decision, without ever
+        setting running back to True if Pause won in the meantime.
+        """
+        with self._worker_lock:
+            try:
+                with self._lock:
+                    self._reap_threads_locked()
+                    # Reserve the roster under the same lock that admits manual
+                    # commands. Neither side needs to hold it through device I/O.
+                    manual = self._baseline_reset_running or self._restart_running
+                    self._handoff = not starting and not manual
+                yield (
+                    _fail(
+                        "Wait for the reset or restart to finish before changing miner settings.",
+                        "Miner Busy",
+                        "warning",
+                    )
+                    if manual
+                    else None
+                )
+            finally:
+                with self._lock:
+                    self._handoff = False
+                    if starting:
+                        self._start_pending = False
+                    # A snapshot may already have reaped a short-lived launch.
+                    if not self.threads:
+                        self.running = False
+
     def start_autotuner(self, confirmed=False):
         """Start one tuner thread per enabled miner that has the required limits.
 
@@ -1734,7 +1778,7 @@ class TunerDashboard:
             self._reap_threads_locked()
             if self._baseline_reset_running:
                 blocked = "baseline"
-            elif self._restart_all_running:
+            elif self._restart_running:
                 blocked = "restart"
             elif (
                 self._start_pending
@@ -1746,6 +1790,7 @@ class TunerDashboard:
             else:
                 blocked = None
                 self._start_pending = True
+                self._cancel_start = False
                 approval, self._start_approval = self._start_approval, None
         if blocked == "baseline":
             self.log_message(
@@ -1772,7 +1817,7 @@ class TunerDashboard:
             )
 
         notice = None
-        try:
+        with self._worker_change(starting=True):
             # Snapshot address identities with the same read as the settings.
             # The address may be removed and restored while we build the prompt.
             with _config_lock:
@@ -1876,7 +1921,6 @@ class TunerDashboard:
             stop_event = threading.Event()
             miner_stops = {}
             threads = []
-            self.log_message("Starting autotuning for selected miners...", "success")
             for index, miner in enumerate(ready_miners):
                 miner_event, thread = self._miner_thread(
                     miner, interval, index * STARTUP_STAGGER_SECONDS
@@ -1885,31 +1929,44 @@ class TunerDashboard:
                 threads.append(thread)
 
             with self._lock:
+                if self._cancel_start or self._close_requested.is_set():
+                    return _fail("Start cancelled.", "Autotuner", "warning")
                 self.stop_event = stop_event
                 self._miner_stops = miner_stops
-            for thread in threads:
-                thread.start()
-            with self._lock:
-                self.threads = threads
-                # Stop can land after the events are published and before the
-                # threads are stored. Leave Running clear when that stop won.
+                for thread in threads:
+                    if self._close_requested.is_set():
+                        break
+                    try:
+                        thread.start()
+                    except (RuntimeError, OSError):
+                        # Keep already launched workers tracked until they exit.
+                        self._signal_all_stops()
+                        return _fail(
+                            f"Could not start tuning {thread.miner_ip}. "
+                            "Start cancelled. Wait for tuning to stop and try again.",
+                            "Autotuner Start Failed",
+                        )
+                    self.threads.append(thread)
+                # Close may have arrived inside the final Thread.start().
+                if self._close_requested.is_set():
+                    self._signal_all_stops()
+                    return _fail("Start cancelled.", "Autotuner", "warning")
                 stopped = self._stop_in_progress or stop_event.is_set()
                 self.running = not stopped
                 if stopped:
                     for event in miner_stops.values():
                         event.set()
+            self.log_message("Starting autotuning for selected miners...", "success")
             self._wake.set()
             result = {"ok": True}
             if notice is not None:
                 result["notice"] = notice
             return result
-        finally:
-            with self._lock:
-                self._start_pending = False
 
     def stop_autotuner(self):
         """Ask every tuner thread to leave, then log when they have."""
         with self._lock:
+            self._cancel_start = True
             if self._stop_in_progress:
                 return {"ok": True}
             if self.stop_event is None and not self.threads:
@@ -1926,7 +1983,11 @@ class TunerDashboard:
                 thread.join(timeout=12)
             self._finish_stop()
 
-        threading.Thread(target=join_threads, daemon=True).start()
+        try:
+            threading.Thread(target=join_threads, daemon=True).start()
+        except (RuntimeError, OSError):
+            # Already signaled. Snapshots can reap any remaining workers.
+            self._finish_stop()
         return {"ok": True}
 
     def _reset_and_mark(self, miners):
@@ -1955,14 +2016,9 @@ class TunerDashboard:
         with self._lock:
             if self._baseline_reset_running:
                 blocked = "reset"
-            elif self._restart_all_running:
+            elif self._restart_running:
                 blocked = "restart"
-            elif (
-                self.running
-                or self._stop_in_progress
-                or self._start_pending
-                or any(thread.is_alive() for thread in self.threads)
-            ):
+            elif self._autotuner_active_locked():
                 blocked = "busy"
             else:
                 blocked = None
@@ -2063,22 +2119,13 @@ class TunerDashboard:
         ip = str(ip or "").strip()
         if not ip:
             return _fail("Please select a miner first.", "No Selection", "warning")
-        try:
-            miner = next((row for row in get_miners() if row.get("ip") == ip), None)
-        except OSError:
-            return self._launch_failed("the baseline reset", roster_unreadable=True)
-        if miner is None:
-            return _fail(f"{ip} is not a saved miner.", "Miner Not Found", "warning")
         with self._lock:
             self._reap_threads_locked()
             if self._baseline_reset_running:
                 blocked = "baseline"
-            elif self._restart_all_running:
+            elif self._restart_running:
                 blocked = "restart"
-            elif self._start_pending or any(
-                getattr(thread, "miner_ip", None) == ip and thread.is_alive()
-                for thread in self.threads
-            ):
+            elif self._miner_busy_locked(ip):
                 blocked = "tuning"
             else:
                 blocked = None
@@ -2113,6 +2160,16 @@ class TunerDashboard:
                 "warning",
             )
         try:
+            # Reserve the roster before reading the target, not after: an edit
+            # or deletion could otherwise redirect the reset to a stale address.
+            try:
+                miner = next((row for row in get_miners() if row.get("ip") == ip), None)
+            except OSError:
+                return self._launch_failed("the baseline reset", roster_unreadable=True)
+            if miner is None:
+                return _fail(
+                    f"{ip} is not a saved miner.", "Miner Not Found", "warning"
+                )
             stock = stock_text(board_for_record(miner))
             self.log_message(f"Resetting {ip} to {stock}.", "info")
             failed = self._reset_and_mark([miner])
@@ -2268,7 +2325,7 @@ class TunerDashboard:
         """Restart every saved miner. The page confirms before it calls this."""
         with self._lock:
             self._reap_threads_locked()
-            if self._restart_all_running:
+            if self._restart_running:
                 blocked = "restart"
             elif self._baseline_reset_running:
                 blocked = "baseline"
@@ -2276,13 +2333,11 @@ class TunerDashboard:
                 blocked = "tuning"
             else:
                 blocked = None
-                self._restart_all_running = True
+                self._restart_running = True
         if blocked == "restart":
-            self.log_message(
-                "A restart of all miners is already in progress.", "warning"
-            )
+            self.log_message("A miner restart is already in progress.", "warning")
             return _fail(
-                "A restart of all miners is already in progress.",
+                "A miner restart is already in progress.",
                 "Restart in Progress",
                 "warning",
             )
@@ -2308,13 +2363,13 @@ class TunerDashboard:
             miners = list(get_miners())
         except OSError:
             with self._lock:
-                self._restart_all_running = False
+                self._restart_running = False
             return self._launch_failed(
                 "the restart of all miners", roster_unreadable=True
             )
         if not miners:
             with self._lock:
-                self._restart_all_running = False
+                self._restart_running = False
             return _fail(
                 "Please add a miner first before restarting all miners.",
                 "No Miners Found",
@@ -2330,7 +2385,7 @@ class TunerDashboard:
                 return
             finally:
                 with self._lock:
-                    self._restart_all_running = False
+                    self._restart_running = False
             if failed:
                 self.log_message(
                     f"Restart of all miners finished with {failed} failure(s).",
@@ -2343,7 +2398,7 @@ class TunerDashboard:
             threading.Thread(target=work, daemon=True).start()
         except (RuntimeError, OSError):
             with self._lock:
-                self._restart_all_running = False
+                self._restart_running = False
             return self._launch_failed("the restart of all miners")
         return {"ok": True}
 
@@ -2440,13 +2495,16 @@ class TunerDashboard:
         ip = str(ip or "").strip()
         if not ip:
             return _fail("Please select a miner to delete.", "No Selection", "warning")
-        if not any(miner["ip"] == ip for miner in get_miners()):
-            return _fail(f"Miner with IP {ip} was not found.")
-        self._signal_miner_stop(ip)
-        remove_miner(ip)
-        with self._lock:
-            self._rows = [row for row in self._rows if row["ip"] != ip]
-            self._drop_miner_runtime_locked(ip)
+        with self._worker_change() as blocked:
+            if blocked:
+                return blocked
+            if not any(miner["ip"] == ip for miner in get_miners()):
+                return _fail(f"Miner with IP {ip} was not found.")
+            self._signal_miner_stop(ip)
+            remove_miner(ip)
+            with self._lock:
+                self._rows = [row for row in self._rows if row["ip"] != ip]
+                self._drop_miner_runtime_locked(ip)
         self.log_message("Miner(s) removed successfully.", "success")
         return {"ok": True}
 
@@ -2516,9 +2574,11 @@ class TunerDashboard:
                 miner["repasted_on"] = repasted_on
             return True
 
-        # Serialize the handoff with other edits. Settings readers cannot see
-        # the successful move until the old worker has been told to stop.
-        with self._edit_lock:
+        # Settings readers cannot see the successful move until the old worker
+        # has been told to stop. The probe above doesn't block other edits.
+        with self._worker_change() as blocked:
+            if blocked:
+                return blocked
             try:
                 with self._lock, _config_lock:
                     saved = modify_config(mutate)
@@ -2564,15 +2624,13 @@ class TunerDashboard:
             self._reap_threads_locked()
             if self._baseline_reset_running:
                 blocked = "baseline"
-            elif self._restart_all_running:
+            elif self._restart_running:
                 blocked = "restart"
-            elif any(
-                getattr(thread, "miner_ip", None) == ip and thread.is_alive()
-                for thread in self.threads
-            ):
+            elif self._miner_busy_locked(ip):
                 blocked = "tuning"
             else:
                 blocked = None
+                self._restart_running = True
         if blocked == "baseline":
             self.log_message(
                 "Wait for the baseline reset to finish before restarting this miner.",
@@ -2600,8 +2658,12 @@ class TunerDashboard:
                 "Autotuner Running",
                 "warning",
             )
-        self.log_message(f"Restarting miner at {ip}...", "warning")
-        message = restart_bitaxe(ip)
+        try:
+            self.log_message(f"Restarting miner at {ip}...", "warning")
+            message = restart_bitaxe(ip)
+        finally:
+            with self._lock:
+                self._restart_running = False
         if not restart_was_accepted(message):
             self.log_message(message, "error")
             return _fail(message, "Restart Failed")
@@ -2801,13 +2863,16 @@ class TunerDashboard:
                 else:
                     enabled.append(miner["ip"])
 
-        if modify_config(mutate) is False:
-            return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
-        # A running tuner reads its mode once, so a miner whose mode changed
-        # starts over in the new one.
-        for ip in [*stopped, *(ip for ip in enabled if ip in mode_changed)]:
-            self._signal_miner_stop(ip)
-        self._start_miners_if_running(enabled)
+        with self._worker_change() as blocked:
+            if blocked:
+                return blocked
+            if modify_config(mutate) is False:
+                return _fail(CONFIG_CORRUPT_MESSAGE, "Config file damaged", "error")
+            # A running tuner reads its mode once, so a miner whose mode changed
+            # starts over in the new one.
+            for ip in [*stopped, *(ip for ip in enabled if ip in mode_changed)]:
+                self._signal_miner_stop(ip)
+            self._start_miners_if_running(enabled)
         self.log_message("Updated AutoTuner settings for all miners.", "success")
         return {"ok": True}
 
@@ -3072,6 +3137,9 @@ class TunerDashboard:
                 ):
                     continue
                 quiet = ip in self._overheat_clear_failed
+            # Close can request cancellation before it can signal the workers.
+            if self._close_requested.is_set():
+                continue
             ok, error = patch_system(ip, {"overheat_mode": 0})
             with self._lock:
                 if ok:
@@ -3121,10 +3189,22 @@ class TunerDashboard:
                 names[ip] = name
         return names
 
+    def _miner_busy_locked(self, ip):
+        """A pending launch may not have published the miner's thread yet."""
+        return (
+            self._start_pending
+            or self._handoff
+            or any(
+                getattr(thread, "miner_ip", None) == ip and thread.is_alive()
+                for thread in self.threads
+            )
+        )
+
     def _autotuner_active_locked(self):
         """True while a tuner thread is starting, running, or still leaving."""
         return (
             self.running
+            or self._handoff
             or self._start_pending
             or self._stop_in_progress
             or any(thread.is_alive() for thread in self.threads)
@@ -3157,6 +3237,7 @@ class TunerDashboard:
                 miner.get("max_vr_temp"),
             ),
             kwargs={
+                "close_requested": self._close_requested,
                 "stop_event": miner_event,
                 "startup_delay": startup_delay,
             },
@@ -3175,7 +3256,7 @@ class TunerDashboard:
                 not self.running
                 or self._stop_in_progress
                 or self._baseline_reset_running
-                or self._restart_all_running
+                or self._restart_running
             ):
                 return
             self._reap_threads_locked()
@@ -3221,22 +3302,42 @@ class TunerDashboard:
             if (
                 not self.running
                 or self._stop_in_progress
+                or self._close_requested.is_set()
                 or (self.stop_event is not None and self.stop_event.is_set())
             ):
                 return
-            for ip, event in events.items():
-                self._miner_stops[ip] = event
-            self.threads.extend(threads)
-        for thread in threads:
-            thread.start()
-        with self._lock:
+            # Only publish joinable threads. Pause and snapshots take this same
+            # lock; neither can mistake a worker being started for a dead one.
+            started, failed = [], []
+            for thread in threads:
+                if self._close_requested.is_set():
+                    return
+                ip = thread.miner_ip
+                try:
+                    thread.start()
+                except (RuntimeError, OSError):
+                    failed.append(ip)
+                    continue
+                self._miner_stops[ip] = events[ip]
+                self.threads.append(thread)
+                started.append(ip)
+            if self._close_requested.is_set():
+                return
             if self._stop_in_progress or (
                 self.stop_event is not None and self.stop_event.is_set()
             ):
                 for event in events.values():
                     event.set()
-        names = ", ".join(miner["ip"] for miner in ready)
-        self.log_message(f"Starting autotuning for {names}.", "success")
+        if started:
+            self.log_message(
+                f"Starting autotuning for {', '.join(started)}.", "success"
+            )
+        if failed:
+            self.log_message(
+                f"Could not start tuning {', '.join(failed)}. Settings were saved. "
+                "Pause and start the autotuner to retry.",
+                "error",
+            )
 
     def _signal_miner_stop(self, ip):
         """Ask the tuner thread for one address to leave. Other miners keep running."""
@@ -3255,10 +3356,18 @@ class TunerDashboard:
         for event in events:
             event.set()
 
+    def _take_finished_locked(self):
+        # Check liveness once per worker. A thread exiting between two passes
+        # could otherwise disappear from both lists without a final update.
+        alive, finished = [], []
+        for thread in self.threads:
+            (alive if thread.is_alive() else finished).append(thread)
+        self.threads = alive
+        return finished
+
     def _reap_threads_locked(self):
         """Drop tuner threads that have already exited and mark those rows stopped."""
-        finished = [thread for thread in self.threads if not thread.is_alive()]
-        self.threads = [thread for thread in self.threads if thread.is_alive()]
+        finished = self._take_finished_locked()
         if finished:
             self._publish_stopped_phases(finished)
         if (
@@ -3266,6 +3375,7 @@ class TunerDashboard:
             and not self.threads
             and not self._stop_in_progress
             and not self._start_pending
+            and not self._handoff
         ):
             self.running = False
 
@@ -3276,31 +3386,24 @@ class TunerDashboard:
             alive and not self.running and not self._baseline_reset_running
         ):
             status, label = "stopping", "Stopping"
-        elif self._baseline_reset_running:
+        elif self._baseline_reset_running and not self.running:
             status, label = "resetting", "Resetting"
-        elif self._restart_all_running and not self.running:
+        elif self._restart_running and not self.running:
             status, label = "restarting", "Restarting"
         elif self.running:
             status, label = "running", "Running"
         else:
             status, label = "idle", "Monitoring"
-        reset_locked = (
+        manual_locked = (
             self._baseline_reset_running
-            or self._restart_all_running
-            or self.running
-            or self._stop_in_progress
-            or self._start_pending
-            or alive
+            or self._restart_running
+            or self._autotuner_active_locked()
         )
         return {
             "status": status,
             "status_label": label,
-            "reset_enabled": not reset_locked,
-            "restart_all_enabled": not (
-                self._restart_all_running
-                or self._baseline_reset_running
-                or self._autotuner_active_locked()
-            ),
+            "reset_enabled": not manual_locked,
+            "restart_all_enabled": not manual_locked,
             "scan_enabled": not self._scan_running,
         }
 
@@ -3340,25 +3443,29 @@ class TunerDashboard:
 
     def _finish_stop(self):
         with self._lock:
-            finished = [thread for thread in self.threads if not thread.is_alive()]
-            self.threads = [thread for thread in self.threads if thread.is_alive()]
-            self._stop_in_progress = False
+            finished = self._take_finished_locked()
             self.running = False
             still_running = bool(self.threads)
+            try:
+                # Finish publishing before Start can give these addresses to
+                # new workers. Their first phase must not be overwritten.
+                self._publish_stopped_phases(finished)
+            finally:
+                self._stop_in_progress = False
         if still_running:
             self.log_message(
                 "Some tuner threads are still finishing a request.", "warning"
             )
         else:
             self.log_message("Autotuning stopped.", "warning")
-        self._publish_stopped_phases(finished)
 
 
-def _run_after(previous, target, *args, **kwargs):
-    """Wait for `previous` to exit when there is one, then run `target`."""
+def _run_after(previous, target, *args, close_requested, stop_event, **kwargs):
+    """Preserve the join chain even if this replacement has been cancelled."""
     if previous is not None:
         previous.join()
-    target(*args, **kwargs)
+    if not close_requested.is_set() and not stop_event.is_set():
+        target(*args, stop_event=stop_event, **kwargs)
 
 
 class DashboardApi:
