@@ -82,6 +82,152 @@ def _join_fleet_workers():
                 worker.join()
 
 
+class TunerDraftTests(unittest.TestCase):
+    def setUp(self):
+        self.miners = [
+            config.new_miner_record(
+                "Bitaxe", f"192.0.2.{i}", name, config.get_default_config()
+            )
+            for i, name in enumerate(("Alpha", "Bravo"), 1)
+        ]
+        self.enterContext(temp_config(self.miners))
+        self.enterContext(
+            mock.patch.object(dashboard, "local_ipv4", return_value="192.0.2.1")
+        )
+        self.app = TunerDashboard()
+        self.api = DashboardApi(self.app)
+        self.start = self.enterContext(
+            mock.patch.object(self.app, "_start_miners_if_running")
+        )
+        self.stop = self.enterContext(mock.patch.object(self.app, "_signal_miner_stop"))
+
+    def reject(self, form):
+        before = config.get_miners()
+        result = self.api.save_autotuner_settings(form["miners"], form.get("draft"))
+        self.assertFalse(result["ok"])
+        self.assertIn("reopen", result["message"].lower())
+        self.assertEqual(config.get_miners(), before)
+        self.start.assert_not_called()
+        self.stop.assert_not_called()
+
+    def test_stale_peer_rejects_every_row_before_saving_or_signaling(self):
+        for change in (
+            {"enabled": False},
+            {"mode": "efficiency"},
+            {"start_freq": 600},
+            {"max_watts": 23},
+            {"board": "402"},
+        ):
+            with self.subTest(change=change), temp_config(self.miners):
+                form = self.api.get_autotuner_settings()
+                form["miners"][0]["enabled"] = False
+                self.assertTrue(config.update_miner("192.0.2.2", change))
+                self.reject(form)
+
+    def test_replacement_at_commit_rejects_even_an_identical_miner(self):
+        form = self.api.get_autotuner_settings()
+        form["miners"][0]["enabled"] = False
+
+        def replace_before_mutation(mutator):
+            saved = config.load_config()
+            peer = saved["miners"].pop()
+            config.save_config(saved)
+            saved["miners"].append(peer)
+            config.save_config(saved)
+            return config.modify_config(mutator)
+
+        with mock.patch.object(dashboard, "modify_config", replace_before_mutation):
+            self.reject(form)
+
+    def test_default_changes_at_commit_invalidate_presets(self):
+        for defaults in ({"default_target_temp": 55}, {"supply_watts": 30}):
+            with self.subTest(defaults=defaults), temp_config(self.miners):
+                form = self.api.get_autotuner_settings()
+                row = form["miners"][0]
+                row.update(mode="efficiency", fields=row["presets"]["efficiency"])
+
+                def change_defaults_before_mutation(mutator, defaults=defaults):
+                    saved = config.load_config()
+                    saved.update(defaults)
+                    self.assertTrue(config.save_config(saved))
+                    result = config.modify_config(mutator)
+                    self.assertEqual(config.load_config(), saved)
+                    return result
+
+                with mock.patch.object(
+                    dashboard, "modify_config", change_defaults_before_mutation
+                ):
+                    self.reject(form)
+
+    def test_missing_superseded_or_ambiguous_draft_cannot_save(self):
+        form = self.api.get_autotuner_settings()
+        self.assertFalse(self.api.save_autotuner_settings(form["miners"])["ok"])
+        fresh = self.api.get_autotuner_settings()
+        self.reject(form)
+        for wrong in (None, True, "", "old"):
+            self.reject(dict(fresh, draft=wrong))
+        first, second = fresh["miners"]
+        for malformed in (
+            [first],
+            [first, first],
+            [first, dict(second, ip="192.0.2.3")],
+        ):
+            self.reject(dict(fresh, miners=malformed))
+        with temp_config([*self.miners, self.miners[1]]):
+            self.reject(fresh)
+
+    def test_deleted_miner_is_not_silently_skipped(self):
+        form = self.api.get_autotuner_settings()
+        form["miners"][0]["enabled"] = False
+        config.remove_miner("192.0.2.2")
+        self.reject(form)
+
+    def test_failed_write_does_not_apply_or_consume_the_draft(self):
+        form = self.api.get_autotuner_settings()
+        rows = form["miners"]
+        rows[0]["enabled"] = False
+        before = config.get_miners()
+        for failure in ({"side_effect": PermissionError}, {"return_value": False}):
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(config, "save_config", **failure),
+            ):
+                result = self.api.save_autotuner_settings(rows, form["draft"])
+                self.assertFalse(result["ok"])
+                self.assertNotIn("reopen", result["message"].lower())
+                self.assertEqual(config.get_miners(), before)
+                self.start.assert_not_called()
+                self.stop.assert_not_called()
+        self.assertTrue(self.api.save_autotuner_settings(rows, form["draft"])["ok"])
+        self.assertFalse(config.get_miners()[0]["enabled"])
+        self.stop.assert_called_once_with("192.0.2.1")
+
+    def test_unrelated_settings_preserve_the_draft_and_validation_can_be_retried(self):
+        form = self.api.get_autotuner_settings()
+        rows = form["miners"]
+        self.assertTrue(config.update_miner("192.0.2.1", {"nickname": "New"}))
+        settings = self.api.get_global_settings()["settings"]
+        self.assertTrue(
+            self.api.save_global_settings(
+                dict(settings, network_stats_enabled=True, default_mode="efficiency")
+            )["ok"]
+        )
+        rows[0]["fields"]["max_watts"] = "oops"
+        self.assertFalse(
+            self.api.save_autotuner_settings(rows, form.get("draft"))["ok"]
+        )
+        rows[0]["fields"]["max_watts"] = "30"
+        self.assertTrue(self.api.save_autotuner_settings(rows, form.get("draft"))["ok"])
+        miner = config.get_miners()[0]
+        self.assertEqual(miner["nickname"], "New")
+        self.assertEqual(miner["max_watts"], 30)
+        self.start.assert_called_once()
+        saved = config.load_config()
+        self.assertTrue(saved["network_stats_enabled"])
+        self.assertEqual(saved["default_mode"], "efficiency")
+        self.assertNotIn("draft", saved)
+
+
 class DisplayHelperTests(unittest.TestCase):
     def test_over_limit_reads_text_numbers(self):
         self.assertTrue(dashboard.over_limit("15.2", 15))

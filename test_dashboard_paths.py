@@ -1747,6 +1747,33 @@ class RowActionTests(unittest.TestCase):
 
 
 class MinerEditTests(unittest.TestCase):
+    def test_edit_metadata_must_match_the_form_before_an_address_probe(self):
+        ip = "192.0.2.1"
+        with temp_config([_gamma(ip, name="")]):
+            app = TunerDashboard()
+            app.load_rows()
+            api = DashboardApi(app)
+            row = api.get_snapshot()["miners"][0]
+            args = (ip, "New name", ip, "", row["row_id"])
+            original = [row["name"], row["repasted_on"]]
+            self.assertEqual(original, [f"Miner-{ip}", ""])
+            self.assertTrue(api.edit_miner(*args, original)["ok"])
+            saved = config.load_config()
+            with (
+                mock.patch("dashboard.get_system_info") as probe,
+                mock.patch.object(app, "_start_miners_if_running") as start,
+            ):
+                reply = api.edit_miner(
+                    ip, original[0], "192.0.2.9", "2025-01-02", row["row_id"], original
+                )
+                self.assertFalse(reply["ok"])
+                self.assertIn("Reopen Edit Miner", reply["message"])
+                self.assertEqual(config.load_config(), saved)
+                probe.assert_not_called()
+                start.assert_not_called()
+            # Existing callers can still omit the optional original metadata.
+            self.assertTrue(api.edit_miner(*args)["ok"])
+
     def test_remove_needs_a_saved_miner(self):
         with temp_config([_gamma()]):
             app = TunerDashboard()
@@ -2291,13 +2318,20 @@ class PageApiTests(unittest.TestCase):
             "start_scan": ("10.0.0.1", "10.0.0.2"),
             "cancel_scan": (),
             "remove_miner_address": ("10.0.0.8", "row-a"),
-            "edit_miner": ("10.0.0.8", "A", "10.0.0.8", "2026-10-01", "row-a"),
+            "edit_miner": (
+                "192.0.2.8",
+                "A",
+                "192.0.2.8",
+                "2026-10-01",
+                "row-a",
+                ["B", ""],
+            ),
             "restart_miner": ("10.0.0.8", "row-a"),
             "reset_miner_baseline": ("10.0.0.8", "row-a"),
             "get_global_settings": (),
             "save_global_settings": ({"x": 1},),
             "get_autotuner_settings": (),
-            "save_autotuner_settings": ([],),
+            "save_autotuner_settings": ([], "draft-id"),
             "set_fullscreen": (True,),
         }
         for name, args in calls.items():

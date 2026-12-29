@@ -17,6 +17,7 @@ const INTERNET_SWITCHES = [
 const FALLBACK_PROMPT = "Set every miner to the Gamma 601 stock clocks (525 MHz / 1150 mV) and make those its start clocks?\n\nThe next Start Autotuner tunes every miner up from there.";
 const FALLBACK_MINER_PROMPT = "Set {miner} to the {board} stock clocks ({stock}) and make those its start clocks?\n\nHistory marks the reset, so Since reset can start there.";
 
+const MINER_SAVE_FEEDBACK_MS = 10_000;
 const $ = (id) => document.getElementById(id);
 
 let logCursor = 0;
@@ -24,9 +25,11 @@ let selectedIp = "";
 let editSession = null;
 let scanWasRunning = false;
 let fullscreen = false;
-let polling = false;
+let polling = null;
 let confirmResolver = null;
 let pollStarted = false;
+let tunerSession = null;
+let tunerOpenPending = null;
 let tunerRows = [];
 let tunerIndex = -1;
 let tunerClipboard = null;
@@ -58,7 +61,9 @@ function openModal(id) {
 
 function closeModal(id) {
   if (id === "edit") editSession = null;
+  if (id === "tuner") tunerSession = null;
   $(id).hidden = true;
+  if (id === "notice" || id === "confirm") focusMinerSave(activeMinerForm());
   // A delayed reply can show a notice over a different miner's menu.
   if (id === "notice" && !$("row-menu").hidden) return;
   clearSelection();
@@ -151,6 +156,7 @@ function toggleSettingsMenu() {
 }
 
 let runBusy = false;
+let runAwaitingSnapshot = false;
 
 function applyControls(controls) {
   controls = controls || {};
@@ -172,9 +178,10 @@ function applyControls(controls) {
     run.dataset.action = "start";
   }
   const actionable = status === "idle" || status === "running";
-  run.disabled = runBusy || !actionable;
-  if (runBusy) run.classList.add("is-busy");
-  const busy = runBusy || status === "stopping";
+  const awaitingRun = runBusy || runAwaitingSnapshot;
+  run.disabled = awaitingRun || !actionable;
+  if (awaitingRun) run.classList.add("is-busy");
+  const busy = awaitingRun || status === "stopping";
   run.setAttribute("aria-busy", busy ? "true" : "false");
   $("reset").disabled = !controls.reset_enabled;
   $("restart-all").disabled = !controls.restart_all_enabled;
@@ -582,18 +589,79 @@ function windowFocused() {
   return document.visibilityState === "visible" && document.hasFocus();
 }
 
-async function poll() {
-  const bridge = api();
-  if (!bridge || polling) return;
-  polling = true;
+const TUNER_SNAPSHOT_TIMEOUT_MS = 2000;
+const RECOVERY_SNAPSHOT_TIMEOUT_MS = 10_000;
+const MAX_RECOVERY_READS = 3;
+const TUNER_STATUSES = new Set(["idle", "running", "stopping", "resetting", "restarting"]);
+let recoveryReads = 0;
+
+function statusCheckAvailable() {
+  return runAwaitingSnapshot && recoveryReads >= MAX_RECOVERY_READS && (!polling || polling.expired);
+}
+
+function syncStatusCheck() {
+  $("check-status").hidden = !statusCheckAvailable();
+}
+
+async function readSnapshot(bridge, request) {
   try {
     const snapshot = await bridge.get_snapshot(logCursor, windowFocused());
-    if (snapshot && snapshot.miners) applySnapshot(snapshot);
+    if (polling === request && Array.isArray(snapshot?.miners) && TUNER_STATUSES.has(snapshot.controls?.status)) {
+      applySnapshot(snapshot);
+      if (runAwaitingSnapshot) {
+        runAwaitingSnapshot = false;
+        recoveryReads = 0;
+        applyControls(snapshot.controls);
+      }
+    }
   } catch (_error) {
-    // Keep the last good screen. The next poll tries again.
+    // A failed read cannot rearm Run.
   } finally {
-    polling = false;
+    if (polling === request) {
+      polling = null;
+      syncStatusCheck();
+    }
   }
+}
+
+async function poll(source = "timer") {
+  const bridge = api();
+  if (!bridge || (source !== "change" && polling && !polling.expired)) return;
+  if (source === "manual" && !statusCheckAvailable()) return;
+  const recovering = runAwaitingSnapshot && source === "timer";
+  // pywebview cannot cancel a lost call. Bound unattended retries; an explicit
+  // Check status can try again without replaying a tuner command.
+  if (recovering && recoveryReads >= MAX_RECOVERY_READS) return;
+  if (recovering) recoveryReads++;
+  const request = { source, expired: false };
+  polling = request;
+  syncStatusCheck();
+  const read = readSnapshot(bridge, request);
+  if (!runAwaitingSnapshot && source !== "change") return read;
+
+  // Let the timer retry after the deadline, but accept a late reply if no
+  // newer poll has superseded it. Ordinary polls stay single-flight.
+  let deadline;
+  const timeout = new Promise((resolve) => {
+    deadline = setTimeout(() => {
+      request.expired = true;
+      if (polling === request) syncStatusCheck();
+      resolve();
+    }, source === "change" ? TUNER_SNAPSHOT_TIMEOUT_MS : RECOVERY_SNAPSHOT_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([read, timeout]);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+function refreshTunerSnapshot() {
+  // A tuner or active-roster change invalidates the old Run action and any
+  // pending read. Only a current snapshot can rearm Run, even after a timeout.
+  runAwaitingSnapshot = true;
+  applyControls(lastSnapshot.controls);
+  return poll("change");
 }
 
 function requireSelection(message) {
@@ -621,8 +689,7 @@ async function onRun() {
       }
       if (result && result.notice) showNotice(result.notice);
     }
-    const snapshot = await bridge.get_snapshot(logCursor, windowFocused());
-    if (snapshot && snapshot.miners) applySnapshot(snapshot);
+    await refreshTunerSnapshot();
   } catch (_error) {
     // The next poll reconciles the button with the tuner.
   } finally {
@@ -723,7 +790,8 @@ async function removeSelected() {
   if (!yes) return;
   const result = await bridge.remove_miner_address(miner.ip, miner.row_id);
   if (result && !result.ok && result.notice) showNotice(result.notice);
-  poll();
+  if (result?.ok) refreshTunerSnapshot();
+  else poll();
 }
 
 /* Limits screen: chip, regulator, firmware, and tuner limits */
@@ -778,18 +846,97 @@ async function loadLimits() {
   }
 }
 
+function setMinerSaving(id, saving, label = "Saving...") {
+  // Closing the dialog doesn't cancel a write already sent to the bridge.
+  const form = $(`${id}-form`);
+  form.querySelectorAll("input, select, button:not([data-close])").forEach((control) => {
+    control.disabled = saving;
+  });
+  if (!saving && id === "tuner") {
+    for (const field of tunerRows[tunerIndex].unused) tunerField(field).disabled = true;
+  }
+  form.querySelector("button[data-close]").textContent = saving ? "Close" : "Cancel";
+  $(`${id}-submit`).textContent = saving ? label : "Save";
+}
+
+function activeMinerForm() {
+  // The last visible modal is on top (notice, then confirmation, then forms).
+  const modals = document.querySelectorAll(".modal:not([hidden])");
+  const id = modals[modals.length - 1]?.id;
+  return id === "edit" || id === "tuner" ? id : null;
+}
+
+function minerFormSession(id) {
+  return id === "edit" ? editSession : tunerSession;
+}
+
+function focusMinerSave(id) {
+  if (!id || id !== activeMinerForm()) return;
+  const session = minerFormSession(id);
+  if (!session?.saving && !session?.showSaveError) return;
+  const form = $(`${id}-form`);
+  const target = session.saving ? form.querySelector("button[data-close]") : $(`${id}-submit`);
+  // Reveal the feedback above the actions as well as the focused button.
+  form.scrollTop = form.scrollHeight;
+  target.focus({ preventScroll: true });
+  session.showSaveError = false;
+}
+
+function beginMinerSave(id, session, affectsTuning, label, metadataChanged = false) {
+  session.saving = true;
+  session.showSaveError = false;
+  setFormError(`${id}-error`, "");
+  setMinerSaving(id, true, label);
+  focusMinerSave(id);
+  return setTimeout(() => {
+    // Even a dismissed save may have changed the workers or the saved row.
+    if (affectsTuning) refreshTunerSnapshot();
+    else if (metadataChanged) poll("change");
+    if (session !== minerFormSession(id)) return;
+    // No reply is not a refusal. Keep the submitted form locked until it settles.
+    setFormError(`${id}-error`, "Could not confirm the save yet. Closing does not cancel it. Reopen settings to check what was saved before trying again.");
+    focusMinerSave(id);
+  }, MINER_SAVE_FEEDBACK_MS);
+}
+
+function finishMinerSave(id, session, timer, message) {
+  clearTimeout(timer);
+  if (session !== minerFormSession(id)) return;
+  session.saving = false;
+  setMinerSaving(id, false);
+  setFormError(`${id}-error`, message);
+  session.showSaveError = Boolean(message);
+  focusMinerSave(id);
+}
+
+function completeMinerSave(id, session, affectsTuning, metadata) {
+  if (session === minerFormSession(id)) {
+    closeModal(id);
+  } else {
+    // A dismissed save may still retire a worker. Supersede any pending
+    // snapshot, but leave a settled idle dashboard to its regular timer.
+    const settled = !polling && !runBusy && !runAwaitingSnapshot;
+    if (affectsTuning && settled && lastSnapshot.controls.status === "idle") return;
+  }
+  if (affectsTuning) refreshTunerSnapshot();
+  else if (metadata) {
+    const current = lastSnapshot.miners.find((row) => row.ip === session.ip && row.row_id === session.rowId);
+    const alreadyRead = current?.name === metadata[0] && (current.repasted_on || "") === metadata[1];
+    if (polling || !alreadyRead) poll("change");
+  }
+}
+
 function openEdit() {
   const miner = requireSelection("Please select a miner first.");
   if (!miner) return;
   // The same address can be reopened before a previous save returns.
-  editSession = { ip: miner.ip, rowId: miner.row_id };
+  editSession = { ip: miner.ip, rowId: miner.row_id, metadata: [miner.name, miner.repasted_on || ""] };
   $("edit-name").value = miner.name === "-" ? "" : miner.name;
   $("edit-ip").value = miner.ip;
   $("edit-repasted").value = miner.repasted_on || "";
   $("edit-repasted").max = localDay(new Date());
   setFormError("edit-error", "");
-  $("edit-submit").disabled = false;
-  $("edit-submit").textContent = "Save";
+  setMinerSaving("edit", false);
   hideMenu();
   openModal("edit");
 }
@@ -798,27 +945,32 @@ async function submitEdit(event) {
   event.preventDefault();
   const bridge = api();
   const session = editSession;
-  const button = $("edit-submit");
-  if (!bridge || !session || button.disabled) return;
+  if (!bridge || !session || $("edit-submit").disabled) return;
   const newIp = $("edit-ip").value.trim();
-  button.disabled = true;
-  button.textContent = newIp !== session.ip ? "Checking board..." : "Save";
-  setFormError("edit-error", "");
+  const affectsTuning = newIp !== session.ip;
+  const nickname = $("edit-name").value;
+  const repasted = $("edit-repasted").value;
+  const metadata = nickname !== session.metadata[0] || repasted !== session.metadata[1] ? [nickname, repasted] : null;
+  const timer = beginMinerSave("edit", session, affectsTuning, affectsTuning ? "Checking board..." : "Saving...", Boolean(metadata));
+  let message;
   try {
     const result = await bridge.edit_miner(
-      session.ip, $("edit-name").value, newIp, $("edit-repasted").value, session.rowId,
+      session.ip, nickname, newIp, repasted, session.rowId, session.metadata,
     );
     if (!result.ok) {
-      if (session === editSession) setFormError("edit-error", result.message);
+      message = result.message;
+      // The form may have been reopened from a stale row. Read back without
+      // treating the refusal as a write or replacing a pending change read.
+      if (session === editSession && (polling?.source !== "change" || polling.expired)) poll("change");
       return;
     }
-    if (session === editSession) closeModal("edit");
-    poll();
+    completeMinerSave("edit", session, affectsTuning, metadata);
+  } catch {
+    if (affectsTuning) refreshTunerSnapshot();
+    else if (metadata) poll("change");
+    message = "Could not confirm the save. Check the miner list before trying again.";
   } finally {
-    if (session === editSession) {
-      button.disabled = false;
-      button.textContent = "Save";
-    }
+    finishMinerSave("edit", session, timer, message);
   }
 }
 
@@ -988,14 +1140,13 @@ function validateTuner() {
 function showTuner(index) {
   tunerIndex = index;
   const row = tunerRows[index];
+  setMinerSaving("tuner", false);
   $("tuner-title").textContent = row.label;
   $("tune-enabled").checked = Boolean(row.enabled);
   fillSelect($("tune-mode"), tunerModes, row.mode);
   TUNER_FIELDS.forEach((field) => {
     const input = tunerField(field);
     const unused = row.unused.includes(field);
-    // A board with no sensor for this limit leaves it blank and ignored.
-    input.disabled = unused;
     input.placeholder = unused ? "No sensor" : "";
     input.value = unused || row.fields[field] == null ? "" : row.fields[field];
   });
@@ -1037,12 +1188,28 @@ function renderTunerList() {
 async function openTuner(ip = "") {
   const bridge = api();
   if (!bridge) return;
+  const session = tunerSession = {};
   setFormError("tuner-error", "");
-  const result = await bridge.get_autotuner_settings();
+  // The backend keeps one draft. Share the read so an older click cannot
+  // supersede the latest click's draft if bridge calls execute out of order.
+  const request = tunerOpenPending ??= Promise.resolve().then(() => bridge.get_autotuner_settings());
+  let result;
+  try {
+    result = await request;
+  } catch {
+    if (session === tunerSession) {
+      showNotice({ title: "AutoTuner Settings", message: "Could not open settings. Please try again.", level: "error" });
+    }
+    return;
+  } finally {
+    if (tunerOpenPending === request) tunerOpenPending = null;
+  }
+  if (session !== tunerSession) return;
   if (!result.ok) {
     showNotice(result.notice || { title: "No Miners Found", message: result.message, level: "warning" });
     return;
   }
+  session.draft = result.draft;
   tunerModes = result.modes || [];
   tunerRows = (result.miners || []).map((miner) => ({
     ip: miner.ip,
@@ -1141,8 +1308,9 @@ async function pasteTuner() {
 async function submitTuner(event) {
   event.preventDefault();
   const bridge = api();
-  if (!bridge) return;
-  if (confirmResolver || $("tuner").hidden) return;
+  const session = tunerSession;
+  const button = $("tuner-submit");
+  if (!bridge || !session?.draft || button.disabled || confirmResolver || $("tuner").hidden) return;
   storeTunerForm();
   const warnings = [];
   for (const [index, row] of tunerRows.entries()) {
@@ -1166,15 +1334,23 @@ async function submitTuner(event) {
       message: `${warnings.join("\n\n")}\n\nCheck cooling, power supply and wiring before saving.`,
       danger: true, confirmLabel: "Save higher limits",
     });
-    if (!yes) return;
+    if (!yes || session !== tunerSession) return;
   }
-  const result = await bridge.save_autotuner_settings(payload);
-  if (!result.ok) {
-    setFormError("tuner-error", result.message);
-    return;
+  const timer = beginMinerSave("tuner", session, true);
+  let message;
+  try {
+    const result = await bridge.save_autotuner_settings(payload, session.draft);
+    if (!result.ok) {
+      message = result.message;
+      return;
+    }
+    completeMinerSave("tuner", session, true);
+  } catch {
+    refreshTunerSnapshot();
+    message = "Could not confirm the save. Reopen AutoTuner Settings to check what was saved.";
+  } finally {
+    finishMinerSave("tuner", session, timer, message);
   }
-  closeModal("tuner");
-  poll();
 }
 
 async function setFullscreen(enabled) {
@@ -1215,6 +1391,7 @@ function bind() {
   $("scan-open").addEventListener("click", openScan);
   $("empty-scan").addEventListener("click", openScan);
   $("run").addEventListener("click", onRun);
+  $("check-status").addEventListener("click", () => poll("manual"));
   $("scan-form").addEventListener("submit", submitScan);
   $("scan-cancel").addEventListener("click", closeScan);
   $("edit-form").addEventListener("submit", submitEdit);
@@ -1224,6 +1401,10 @@ function bind() {
     .querySelectorAll('#setup-form input[type="radio"], #setup-ack')
     .forEach((input) => input.addEventListener("change", previewSetup));
   $("tuner-form").addEventListener("submit", submitTuner);
+  for (const id of ["edit", "tuner"]) {
+    $(`${id}-error`).setAttribute("role", "alert");
+    $(`${id}-submit`).setAttribute("aria-describedby", `${id}-error`);
+  }
   $("tuner-copy").addEventListener("click", copyTuner);
   $("tuner-paste").addEventListener("click", pasteTuner);
   TUNER_FIELDS.forEach((field) => {
@@ -1294,6 +1475,15 @@ function bind() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.repeat) {
+      const id = activeMinerForm();
+      // A held Enter must not activate Close or Save after save feedback moves focus.
+      if (id && (event.target === $(`${id}-submit`) ||
+          (minerFormSession(id)?.saving && event.target.matches?.(`button[data-close="${id}"]`)))) {
+        event.preventDefault();
+        return;
+      }
+    }
     if (!$("notice").hidden) {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -1304,6 +1494,21 @@ function bind() {
         // OK is the only focusable control in the notice.
         event.preventDefault();
         $("notice-ok").focus();
+        return;
+      }
+    }
+    if (event.key === "Tab" && !$("confirm").hidden) {
+      // The two confirmation buttons are the only active controls during review.
+      event.preventDefault();
+      const cancel = $("confirm-cancel");
+      (document.activeElement === cancel ? $("confirm-ok") : cancel).focus();
+      return;
+    }
+    if (event.key === "Tab") {
+      const id = activeMinerForm();
+      if (id && minerFormSession(id)?.saving) {
+        event.preventDefault();
+        focusMinerSave(id);
         return;
       }
     }

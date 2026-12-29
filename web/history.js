@@ -15,7 +15,7 @@ const historyState = {
   period: "7d",
   metric: "good_hashrate",
   data: null,
-  loading: false,
+  loading: null,
   reload: false,
   timer: null,
   geometry: null,
@@ -97,9 +97,15 @@ function formatDate(ts) {
 }
 
 // GH/s turns into TH/s once the numbers on screen pass 1,000.
-function metricScale(meta, values) {
-  const peak = Math.max(0, ...values.filter(finite).map(Number));
-  if (meta.unit === "GH/s" && peak >= 1000) return { div: 1000, unit: "TH/s", digits: 2 };
+function metricScale(data) {
+  const { meta } = data;
+  if (meta.unit === "GH/s") {
+    const reachesTH = (value) => finite(value) && Number(value) >= 1000;
+    if (reachesTH(data.best && data.best.value) || reachesTH(data.typical)
+      || Object.values(data.series || {}).some((points) => points.some((point) => reachesTH(point[1])))) {
+      return { div: 1000, unit: "TH/s", digits: 2 };
+    }
+  }
   return { div: 1, unit: meta.unit, digits: meta.digits };
 }
 
@@ -115,20 +121,25 @@ function niceStep(range, count) {
   return step * power;
 }
 
-function niceTicks(min, max, count) {
-  let low = min;
-  let high = max;
-  if (!(high > low)) {
-    const pad = Math.abs(low) * 0.05 || 1;
-    low -= pad;
-    high += pad;
+function niceTicks(min, max, count, digits) {
+  // Uneven buckets of identical readings can average to adjacent floats.
+  // Give them the same padding as a flat line rather than stepping by roundoff.
+  if (max - min <= Number.EPSILON * Math.abs(max) * count) {
+    const pad = Math.abs(min) * 0.05 || 1;
+    min -= pad;
+    max += pad;
   }
-  const step = niceStep(high - low, count);
-  const start = Math.floor(low / step) * step;
-  const end = Math.ceil(high / step) * step;
+  // Work in whole display increments, so neighboring labels stay distinct.
+  const scale = 10 ** digits;
+  const step = Math.max(1, Math.ceil(niceStep((max - min) * scale, count)));
+  const first = Math.floor(min * scale / step);
+  const last = Math.ceil(max * scale / step);
   const ticks = [];
-  for (let value = start; value <= end + step / 2; value += step) ticks.push(Number(value.toFixed(10)));
-  return { low: start, high: end, ticks, step };
+  // At most count intervals plus one rounded out at each edge.
+  for (let i = 0; i <= count + 2 && i <= last - first; i++) {
+    ticks.push((first + i) * step / scale);
+  }
+  return { low: first * step / scale, high: last * step / scale, ticks, step: step / scale };
 }
 
 function timeTicks(t0, t1, maxTicks) {
@@ -269,10 +280,13 @@ function syncFilters(data) {
     });
     select.dataset.key = key;
   }
-  select.value = data.filters.ip || "";
-  historyState.ip = data.filters.ip || "";
+  const ip = data.filters.ip || "";
+  const minerChanged = historyState.ip !== ip;
+  select.value = ip;
+  historyState.ip = ip;
   historyState.period = data.filters.period;
   historyState.metric = data.filters.metric;
+  if (minerChanged) saveFilters();
   syncSegments();
 }
 
@@ -423,6 +437,17 @@ function drawAxisX(group, ticks, x, top, bottom) {
 }
 
 function drawLineChart(container, options) {
+  let low = Infinity;
+  let high = -Infinity;
+  for (const { points } of options.series) {
+    for (const [, value] of points) {
+      if (!finite(value)) continue;
+      low = Math.min(low, value);
+      high = Math.max(high, value);
+    }
+  }
+  if (low === Infinity) return null;
+  const yTicks = niceTicks(low, high, options.yCount, options.digits);
   const width = Math.max(container.clientWidth, 320);
   const height = options.height;
   const margin = { top: 10, right: 18, bottom: 24, left: 58 };
@@ -431,16 +456,13 @@ function drawLineChart(container, options) {
   const root = svg("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", "aria-label": options.label });
   const grid = svg("g", { class: "grid" }, root);
   const ticksGroup = svg("g", { class: "tick" }, root);
-  const values = options.series.flatMap((item) => item.points.map((point) => point[1])).filter(finite);
-  if (!values.length) return null;
-  const yTicks = niceTicks(Math.min(...values), Math.max(...values), options.yCount);
   const x = (ts) => margin.left + ((ts - options.t0) / Math.max(options.t1 - options.t0, 1)) * (plotRight - margin.left);
   const y = (value) => plotBottom - ((value - yTicks.low) / Math.max(yTicks.high - yTicks.low, 1e-9)) * (plotBottom - margin.top);
   yTicks.ticks.forEach((tick) => {
     const at = y(tick);
     if (tick !== yTicks.low) svg("line", { x1: margin.left, x2: plotRight, y1: at, y2: at }, grid);
     const label = svg("text", { x: margin.left - 8, y: at + 4, "text-anchor": "end" }, ticksGroup);
-    label.textContent = options.format(tick);
+    label.textContent = formatValue(tick, Number.isInteger(yTicks.step) && Math.abs(tick) >= 100 ? 0 : options.digits);
   });
   drawAxisX({ grid, ticks: ticksGroup }, options.xTicks, x, margin.top, plotBottom);
   svg("line", { class: "baseline", x1: margin.left, x2: plotRight, y1: plotBottom, y2: plotBottom }, root);
@@ -503,7 +525,7 @@ function drawTrend(data, scale) {
     yCount: 5,
     minGap,
     label: `${meta.label} over time`,
-    format: (value) => formatValue(value, scale.digits > 0 && Math.abs(value) < 100 ? scale.digits : 0),
+    digits: scale.digits,
   });
   if (!main) {
     chartEmpty(trend, `No ${meta.label.toLowerCase()} readings in this period yet.`);
@@ -572,51 +594,101 @@ function hoverTrend(event) {
 
 /* Loading and rendering */
 
-function renderHistory(data) {
-  renderNotice(data);
-  const values = [
-    ...Object.values(data.series || {}).flatMap((points) => points.map((point) => point[1])),
-    data.best ? data.best.value : null,
-    data.typical,
-  ];
-  const scale = metricScale(data.meta, values);
-  hideTip();
-  renderKpis(data, scale);
-  drawTrend(data, scale);
+function renderHistory(data, fresh = false) {
+  const body = $("history-body");
+  try {
+    if (historyState.view === "history") {
+      // Lay out the chart at its real width without exposing old or partial figures.
+      body.style.visibility = "hidden";
+      body.hidden = false;
+      hideTip();
+      const scale = metricScale(data);
+      renderNotice(data);
+      renderKpis(data, scale);
+      drawTrend(data, scale);
+    }
+    if (fresh) {
+      syncFilters(data);
+      historyState.data = data;
+      historyStatus("");
+    }
+    return true;
+  } catch (_error) {
+    // The DOM may be partly updated. Don't expose it or redraw the failed cache.
+    body.hidden = true;
+    historyState.data = null;
+    historyState.geometry = null;
+    historyStatus("History could not be displayed.", true);
+    return false;
+  } finally {
+    body.style.visibility = "";
+  }
+}
+
+function historyMatches({ ip, period, metric }) {
+  return ip === historyState.ip && period === historyState.period && metric === historyState.metric;
+}
+
+function historyStatus(message, retry = false) {
+  $("history-message").textContent = message;
+  $("history-retry").hidden = !retry;
+  $("history-status").hidden = !message;
 }
 
 async function loadHistory() {
-  const bridge = api();
-  if (!bridge) return;
-  if (historyState.loading) {
+  // Discard the previous selection before queueing a read. Tab switches and
+  // resizes must not redraw its figures under the new filters either.
+  if (historyState.data && !historyMatches(historyState.data.filters)) {
+    hideTip();
+    historyState.geometry = null;
+    historyState.data = null;
+    $("history-body").hidden = true;
+  }
+  if (!historyState.data) historyStatus("Loading history…");
+  if (historyState.loading && !historyState.loading.slow) {
     historyState.reload = true;
     return;
   }
-  historyState.loading = true;
+  const { ip, period, metric } = historyState;
+  const filters = { ip, period, metric };
+  const request = { slow: false };
+  historyState.loading = request;
+  historyState.reload = false;
+  $("history-retry").disabled = true;
   $("history-body").classList.add("loading");
-  try {
-    const { ip, period, metric } = historyState;
-    const result = await bridge.get_history({ ip, period, metric });
-    // A newer selection is queued. Neither this reply nor a cached redraw
-    // should change the controls that the next request will read.
-    if (ip !== historyState.ip || period !== historyState.period || metric !== historyState.metric) return;
-    if (result && result.ok) {
-      syncFilters(result);
-      historyState.data = result;
-      if (historyState.view === "history") renderHistory(result);
-    } else if (result && result.notice) {
-      showNotice(result.notice);
-    }
-  } catch (_error) {
-    // Keep the last render. The next refresh tries again.
-  } finally {
-    historyState.loading = false;
-    $("history-body").classList.remove("loading");
+  const stale = () => historyState.data ? " Showing the last successful reading." : "";
+  // A slow read may still succeed. Only a user request can supersede it;
+  // the minute timer must not pile up calls if the bridge stops replying.
+  const deadline = setTimeout(() => {
+    request.slow = true;
     if (historyState.reload) {
-      historyState.reload = false;
       loadHistory();
+      return;
+    }
+    historyStatus(`Still waiting for history.${stale()}`, true);
+    $("history-retry").disabled = false;
+  }, 15000);
+  let result;
+  try {
+    const bridge = api();
+    if (bridge) result = await bridge.get_history(filters);
+  } catch (_error) {
+    // A rejected read and an unavailable bridge both allow a fresh read.
+  }
+  clearTimeout(deadline);
+  if (historyState.loading !== request) return;
+  historyState.loading = null;
+  $("history-retry").disabled = false;
+  $("history-body").classList.remove("loading");
+  if (historyMatches(filters)) {
+    if (result && result.ok) {
+      renderHistory(result, true);
+    } else {
+      const message = (result && result.message) || "History could not be read.";
+      historyStatus(`${message}${stale()}`, true);
     }
   }
+  if (historyState.reload) loadHistory();
 }
 
 function setHistoryFilter(change) {
@@ -642,25 +714,33 @@ function setView(view) {
   historyState.timer = null;
   if (view === "limits") loadLimits();
   if (view === "history") {
-    if (historyState.data) renderHistory(historyState.data);
-    loadHistory();
-    historyState.timer = setInterval(loadHistory, HISTORY_REFRESH_MS);
+    if (!historyState.data || renderHistory(historyState.data)) loadHistory();
+    historyState.timer = setInterval(() => {
+      if (!historyState.loading) loadHistory();
+    }, HISTORY_REFRESH_MS);
   }
 }
 
 function bindHistory() {
   readSavedFilters();
+  const picker = $("history-miner");
+  if (historyState.ip) {
+    // Keep the saved selection visible until a successful read supplies the roster.
+    picker.add(new Option(historyState.ip, historyState.ip));
+    picker.value = historyState.ip;
+  }
   syncSegments();
   document.querySelectorAll(".view-tab").forEach((tab) => {
     tab.addEventListener("click", () => setView(tab.dataset.view));
   });
-  $("history-miner").addEventListener("change", (event) => setHistoryFilter({ ip: event.target.value }));
+  picker.addEventListener("change", () => setHistoryFilter({ ip: picker.value }));
   document.querySelectorAll("#history-period button").forEach((button) => {
     button.addEventListener("click", () => setHistoryFilter({ period: button.dataset.period }));
   });
   document.querySelectorAll("#history-metric button").forEach((button) => {
     button.addEventListener("click", () => setHistoryFilter({ metric: button.dataset.metric }));
   });
+  $("history-retry").addEventListener("click", loadHistory);
   $("history-view").addEventListener("scroll", hideTip, { passive: true });
   window.addEventListener("resize", () => {
     clearTimeout(historyState.resizeTimer);
