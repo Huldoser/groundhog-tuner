@@ -357,7 +357,7 @@ function renderKpis(data, scale) {
     addKpi(row, bestLabel(data), scaled(data.best.value, scale), scale.unit, conditionsText(data.best), "good");
   } else {
     const needs = data.filters.ip
-      ? "Needs a sample whose clocks held for 10 minutes."
+      ? "Needs a valid reading after 10 minutes running at the same clock and voltage."
       : "Needs settled readings from all saved miners in the same poll.";
     addKpi(row, bestLabel(data), "No result yet", "", needs, "quiet");
   }

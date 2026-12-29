@@ -62,6 +62,22 @@ class SampleTests(unittest.TestCase):
         )
         self.assertEqual(sample["hashrate"], 1110)
 
+    def test_sample_uses_the_hotter_available_sensor(self):
+        for first, second, expected in ((60, 69, 69), (-1, 65, 65), (61, -1, 61)):
+            info = _info(temp=first, temp2=second)
+            sample = history.sample_from_info("a", "A", info, "hold", True, 1)
+            self.assertEqual(sample["asic_temp"], expected)
+
+    def test_missing_error_rate_does_not_mean_zero_errors(self):
+        for error in (None, "n/a", -1, 101, False):
+            with self.subTest(error=error):
+                sample = history.sample_from_info(
+                    "a", "A", _info(errorPercentage=error), "hold", True, 1
+                )
+                self.assertIsNone(sample["good_hashrate"])
+                self.assertIsNotNone(history.metric_value(sample, "efficiency"))
+                self.assertEqual(sample["settled"], 1)
+
     def test_a_dead_board_is_never_settled(self):
         sample = history.sample_from_info(
             "a",
@@ -231,6 +247,93 @@ class RecorderTests(unittest.TestCase):
         self._observe(frequency=560, uptimeSeconds=120)
         latest = history.load_samples(since=int(self.now), path=self.path)
         self.assertEqual({row["ip"]: row["settled"] for row in latest}["a"], 0)
+
+    def test_settled_samples_need_valid_clocks_and_uptime(self):
+        invalid = {
+            "missing": {"frequency": None},
+            "zero": {"coreVoltage": 0},
+            "flag": {"frequency": True},
+            "unknown": {"uptimeSeconds": None},
+            "overflow": {"coreVoltage": 1e20},
+            "huge": {"frequency": 10**340},
+        }
+        readings = [(ip, ip, _info(**fields), "hold") for ip, fields in invalid.items()]
+        readings.append(("healthy", "A", _info(), "hold"))
+        no_rate = {"frequency": 550, "coreVoltage": 1150, "uptimeSeconds": 7200}
+        readings.append(("idle", "B", no_rate, "hold"))
+        self.recorder.observe(readings)
+        self.now += history.SAMPLE_SECONDS
+        self.recorder.observe(readings)
+        rows = {row["ip"]: row for row in history.load_samples(path=self.path)}
+        self.assertEqual(
+            {ip for ip, row in rows.items() if row["settled"]}, {"healthy"}
+        )
+        self.assertIsNone(rows["overflow"]["voltage"])
+        self.assertIsNone(rows["huge"]["frequency"])
+        self.assertIsNone(rows["flag"]["frequency"])
+        self.assertIsNone(
+            history.summarize(list(rows.values()), "good_hashrate")["best"]
+        )
+
+    def test_interruptions_between_writes_restart_only_that_miners_clock(self):
+        interruptions = {
+            "off": {"hashRate": 0},
+            "fault": {"power_fault": "1"},
+            "hot": {"overheat_mode": 1},
+            "paused": {"miningPaused": True},
+            "unknown": {"coreVoltage": None},
+        }
+        steady = _info(power_fault="none", overheat_mode="0", miningPaused="false")
+        del steady["hashRate"]  # Some reports have only a rolling average.
+        healthy = [(ip, ip, _info(), "hold") for ip in interruptions]
+        healthy.append(("steady", "A", steady, "hold"))
+        self.recorder.observe(healthy)
+        self.now += history.SAMPLE_SECONDS - 30
+        self.recorder.observe(
+            [(ip, ip, _info(**fields), "hold") for ip, fields in interruptions.items()]
+        )
+        self.now += 30
+        self.recorder.observe(healthy)
+        rows = history.load_samples(path=self.path)
+        self.assertEqual({r["ip"] for r in rows if r["settled"]}, {"steady"})
+        self.assertTrue(all(r["good_hashrate"] for r in rows))
+        self.now += history.SAMPLE_SECONDS
+        self.recorder.observe(healthy)
+        recovered = history.load_samples(since=self.now, path=self.path)
+        self.assertEqual(len(recovered), len(healthy))
+        self.assertTrue(all(row["settled"] for row in recovered))
+
+    def test_null_rates_allow_settling_but_zero_rates_do_not(self):
+        readings = [
+            ("null-live", "A", _info(hashRate=None), "hold"),
+            ("zero-live", "B", _info(hashRate=0), "hold"),
+            ("null-1m", "C", _info(hashRate_1m=None), "hold"),
+            ("zero-1m", "D", _info(hashRate_1m=0), "hold"),
+        ]
+        for _, _, info, _ in readings[2:]:
+            del info["hashRate"]
+        self.recorder.observe(readings)
+        self.now += history.SAMPLE_SECONDS
+        self.recorder.observe(readings)
+        rows = {row["ip"]: row for row in history.load_samples(path=self.path)}
+        for ip, settled in (
+            ("null-live", 1),
+            ("zero-live", 0),
+            ("null-1m", 1),
+            ("zero-1m", 0),
+        ):
+            with self.subTest(ip=ip):
+                self.assertEqual(rows[ip]["hashrate"], 1120)
+                self.assertEqual(rows[ip]["settled"], settled)
+
+    def test_an_old_average_cannot_rank_a_stopped_miner(self):
+        self._observe()
+        self.now += history.SAMPLE_SECONDS
+        self._observe(hashRate=0, hashRate_1m=0)
+        rows = history.load_samples(path=self.path, ip="a")
+        self.assertEqual(rows[0]["settled"], 0)
+        self.assertEqual(rows[0]["hashrate"], 1120)
+        self.assertIsNone(history.summarize(rows, "good_hashrate", ip="a")["best"])
 
     def test_forget_restarts_the_settle_clock(self):
         self._observe()

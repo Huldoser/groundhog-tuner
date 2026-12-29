@@ -13,6 +13,8 @@ from boards import (
     board_list_note,
     firmware_check,
 )
+from boards import axeos_flag_set as _overheat_mode_set
+from boards import power_fault_set as _power_fault_set
 from config import (
     DEFAULT_MAX_DROOP_MV,
     DEFAULT_MAX_ERROR_PERCENTAGE,
@@ -486,17 +488,6 @@ def _step_down(
     return frequency, voltage, "holding at minimum"
 
 
-def _overheat_mode_set(value):
-    if value is None or value is False:
-        return False
-    if isinstance(value, str):
-        return value.strip().lower() not in ("", "0", "false")
-    try:
-        return float(value) != 0
-    except (TypeError, ValueError):
-        return bool(value)
-
-
 # AxeOS v2.15.1 reports Gamma power as regulator output plus a fixed 5 W for
 # the rest of the board, so a board with the ASIC powered off still reads 5 W.
 # At or under this the ASIC is off. The lowest running clocks read well above it.
@@ -541,14 +532,6 @@ def overheat_ready_to_clear(
     vr_temp = _usable_temp(info.get("vrTemp"))
     vr_cap = _as_float(max_vr_temp)
     return vr_temp is not None and vr_cap is not None and vr_temp <= vr_cap
-
-
-def _power_fault_set(value):
-    if value is None or value is False:
-        return False
-    if isinstance(value, str):
-        return value.strip().lower() not in ("", "0", "false", "none", "null")
-    return bool(value)
 
 
 def _usable_temp(value):

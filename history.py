@@ -16,6 +16,7 @@ import time
 from contextlib import closing
 
 import config
+from boards import asic_temp, axeos_flag_set, power_fault_set
 
 SAMPLE_SECONDS = 10 * 60
 # A sample is settled when its setpoint and the miner's uptime are at least this
@@ -116,9 +117,11 @@ def _connect(path):
 
 
 def _number(value):
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if math.isnan(number) or math.isinf(number):
         return None
@@ -130,9 +133,37 @@ def _positive(value):
     return number if number is not None and number > 0 else None
 
 
-def _whole(value):
+def _clock_value(value):
+    # Keep fractional steps for comparison, but only store values that
+    # round to a positive SQLite INTEGER. One bad miner must not lose a poll.
     number = _number(value)
-    return None if number is None else int(round(number))
+    return number if number is not None and 0 < round(number) < 2**63 else None
+
+
+def _whole(value):
+    number = _clock_value(value)
+    return None if number is None else round(number)
+
+
+def _running_setpoint(info):
+    """An observed interruption invalidates the rolling window, even between writes."""
+    frequency = _clock_value(info.get("frequency"))
+    voltage = _clock_value(info.get("coreVoltage"))
+    if (
+        frequency is None
+        or voltage is None
+        or axeos_flag_set(info.get("miningPaused"))
+        or axeos_flag_set(info.get("overheat_mode"))
+        or power_fault_set(info.get("power_fault"))
+    ):
+        return None
+    # A reported stop takes precedence over stale averages. Missing or
+    # null readings fall back to the next available rate.
+    for key in ("hashRate", "hashRate_1m", "hashRate_10m"):
+        rate = info.get(key)
+        if rate is not None:
+            return (frequency, voltage) if _positive(rate) is not None else None
+    return None
 
 
 def sample_hashrate(info):
@@ -149,9 +180,8 @@ def sample_from_info(ip, name, info, phase, settled, now):
     hashrate = sample_hashrate(info)
     error = _number(info.get("errorPercentage"))
     good = None
-    if hashrate is not None:
-        kept = 1 - (min(max(error or 0.0, 0.0), 100.0) / 100.0)
-        good = hashrate * kept
+    if hashrate is not None and error is not None and 0 <= error <= 100:
+        good = hashrate * (1 - error / 100.0)
     sample = {
         "ts": int(now),
         "ip": ip,
@@ -161,7 +191,7 @@ def sample_from_info(ip, name, info, phase, settled, now):
         "hashrate": hashrate,
         "good_hashrate": good,
         "error_pct": error,
-        "asic_temp": _positive(info.get("temp")),
+        "asic_temp": _positive(asic_temp(info)),
         "vr_temp": _positive(info.get("vrTemp")),
         "power": _positive(info.get("power")),
         "settled": 1 if settled and hashrate is not None else 0,
@@ -263,9 +293,11 @@ class HistoryRecorder:
         for ip, name, info, phase in readings:
             if not isinstance(info, dict):
                 continue
-            setpoint = (info.get("frequency"), info.get("coreVoltage"))
+            setpoint = _running_setpoint(info)
             known = self._setpoints.get(ip)
-            if known is None or known[0] != setpoint:
+            if setpoint is None:
+                self.forget(ip)
+            elif known is None or known[0] != setpoint:
                 self._setpoints[ip] = (setpoint, now)
             live.append((ip, name, info, phase))
         if self._next_write is None:
@@ -275,10 +307,13 @@ class HistoryRecorder:
         self._next_write = now + self._interval
         samples = []
         for ip, name, info, phase in live:
-            held = now - self._setpoints[ip][1]
+            known = self._setpoints.get(ip)
             uptime = _number(info.get("uptimeSeconds"))
-            settled = held >= SETTLED_SECONDS and (
-                uptime is None or uptime >= SETTLED_SECONDS
+            settled = (
+                known is not None
+                and now - known[1] >= SETTLED_SECONDS
+                and uptime is not None
+                and uptime >= SETTLED_SECONDS
             )
             samples.append(sample_from_info(ip, name, info, phase, settled, now))
         record_samples(samples, self._path_fn())
