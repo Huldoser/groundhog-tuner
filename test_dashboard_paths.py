@@ -5,10 +5,13 @@ import sys
 import threading
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import config
 import dashboard
+import history
+from boards import board_for_record
 from dashboard import ALL_AUTOTUNE_FIELDS, DashboardApi, TunerDashboard
 from test_dashboard import blank_miner_row, temp_config
 
@@ -395,6 +398,304 @@ class SetupAndLimitsTests(unittest.TestCase):
         with temp_config([_gamma("10.0.0.8"), _gamma("10.0.0.9", "Beta")]):
             sections = TunerDashboard().get_hardware_limits()["sections"]
         self.assertFalse(any(":" in section["title"] for section in sections))
+
+
+class BackgroundActionTests(unittest.TestCase):
+    def test_reset_marks_saved_stock_clocks_with_broken_console_output(self):
+        miner = _gamma(start_freq=600, start_volt=1200)
+        ip = miner["ip"]
+        with (
+            temp_config([miner]),
+            mock.patch("autotune.set_system_settings", return_value="Applied"),
+            mock.patch.object(
+                config, "print", create=True, side_effect=BrokenPipeError("closed pipe")
+            ),
+        ):
+            app = TunerDashboard()
+            result = app.reset_miner_baseline(ip)
+            saved = config.get_miners()[0]
+            self.assertEqual(
+                (saved["start_freq"], saved["start_volt"]),
+                board_for_record(miner).stock_clocks,
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(set(history.last_events("reset")), {ip})
+
+    def test_reset_does_not_mark_an_address_removed_before_persistence(self):
+        miner = _gamma()
+
+        def apply_and_remove(*_args):
+            saved = config.load_config()
+            saved["miners"] = []
+            config.save_config(saved)
+            return "Applied"
+
+        with (
+            temp_config([miner]),
+            mock.patch("autotune.set_system_settings", side_effect=apply_and_remove),
+        ):
+            app = TunerDashboard()
+            result = app.reset_miner_baseline(miner["ip"])
+            self.assertEqual(config.get_miners(), [])
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(history.last_events("reset"), {})
+            self.assertEqual(app._log[-1]["level"], "error")
+
+    def test_reset_does_not_mark_a_failed_config_write(self):
+        miner = _gamma(start_freq=600, start_volt=1200)
+        with (
+            temp_config([miner]) as path,
+            mock.patch("autotune.set_system_settings", return_value="Applied"),
+            mock.patch("config.os.replace", side_effect=OSError("disk write failed")),
+        ):
+            app = TunerDashboard()
+            before = Path(path).read_bytes()
+            result = app.reset_miner_baseline(miner["ip"])
+            self.assertEqual(Path(path).read_bytes(), before)
+            self.assertFalse(result["ok"], result)
+            self.assertIn("disk write failed", result["message"])
+            self.assertEqual(history.last_events("reset"), {})
+            self.assertEqual(app._log[-1]["level"], "error")
+
+    def test_interrupted_work_is_not_reported_as_a_successful_batch(self):
+        for method, target in (
+            ("reset_baseline", "reset_miners_to_baseline"),
+            ("restart_all_miners", "restart_miners"),
+        ):
+            with (
+                self.subTest(method=method),
+                temp_config([_gamma()]),
+                mock.patch("dashboard.threading.Thread", _InlineThread),
+                mock.patch.object(
+                    dashboard, target, side_effect=OSError("interrupted")
+                ),
+                mock.patch("dashboard.history.record_event") as record,
+            ):
+                app = TunerDashboard()
+                result = getattr(app, method)()
+                self.assertTrue(result["ok"])  # The thread itself started.
+                self.assertEqual(app._log[-1]["level"], "error")
+                self.assertNotIn("success", [line["level"] for line in app._log])
+                self.assertEqual(app.get_snapshot(0)["controls"]["status"], "idle")
+                record.assert_not_called()
+
+    def test_interrupted_single_reset_does_not_mark_history_or_block_retry(self):
+        ip = "192.0.2.1"
+        with (
+            temp_config([_gamma(ip)]),
+            mock.patch("autotune.set_system_settings", side_effect=OSError("stopped")),
+            mock.patch("dashboard.history.record_event") as record,
+        ):
+            app = TunerDashboard()
+            result = app.reset_miner_baseline(ip)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["notice"]["title"], "Reset Failed")
+            self.assertEqual(app._log[-1]["level"], "error")
+            self.assertTrue(app.get_snapshot(0)["controls"]["reset_enabled"])
+            record.assert_not_called()
+
+    def test_interrupted_reset_only_marks_the_miners_it_finished(self):
+        miners = [_gamma(f"192.0.2.{n}") for n in range(1, 4)]
+        with (
+            temp_config(miners),
+            mock.patch("dashboard.threading.Thread", _InlineThread),
+            mock.patch("autotune.time"),
+            mock.patch(
+                "autotune.set_system_settings",
+                side_effect=["Applied settings", OSError("interrupted")],
+            ) as write,
+            mock.patch("dashboard.history.record_event") as record,
+        ):
+            app = TunerDashboard()
+            self.assertTrue(app.reset_baseline()["ok"])
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(app._log[-1]["level"], "error")
+            record.assert_called_once_with(miners[0]["ip"], "reset")
+
+    def test_refused_launch_leaves_controls_ready_for_an_explicit_retry(self):
+        ip = "192.0.2.1"
+        for method, args, target, expected in (
+            ("reset_baseline", (), "reset_miners_to_baseline", 0),
+            ("restart_all_miners", (), "restart_miners", 0),
+            ("start_scan", (ip, ip), "detect_miners", []),
+        ):
+            with (
+                self.subTest(method=method),
+                temp_config([_gamma(ip)]),
+                mock.patch.object(dashboard, target, return_value=expected) as work,
+            ):
+                app = TunerDashboard()
+                action = getattr(DashboardApi(app), method)
+                with mock.patch.object(
+                    threading.Thread, "start", side_effect=RuntimeError("refused")
+                ):
+                    result = action(*args)
+                self.assertFalse(result["ok"])
+                self.assertIn("Could not start", result["message"])
+                self.assertEqual(result["notice"]["level"], "error")
+                self.assertEqual([entry["level"] for entry in app._log], ["error"])
+                work.assert_not_called()
+                snapshot = app.get_snapshot(0)
+                controls = snapshot["controls"]
+                self.assertEqual(controls["status"], "idle")
+                self.assertTrue(controls["reset_enabled"])
+                self.assertTrue(controls["restart_all_enabled"])
+                self.assertTrue(controls["scan_enabled"])
+                self.assertIsNone(snapshot["scan"])
+                with mock.patch("dashboard.threading.Thread", _InlineThread):
+                    self.assertTrue(action(*args)["ok"])
+                work.assert_called_once()
+
+    def test_actions_release_controls_when_the_saved_roster_is_unreadable(self):
+        ip = "192.0.2.1"
+        for method, args, worker in (
+            ("reset_baseline", (), "reset_miners_to_baseline"),
+            ("restart_all_miners", (), "restart_miners"),
+            ("reset_miner_baseline", (ip,), "reset_miners_to_baseline"),
+        ):
+            with (
+                self.subTest(method=method),
+                temp_config([_gamma(ip)]),
+                mock.patch.object(dashboard, worker, return_value=0) as work,
+            ):
+                app = TunerDashboard()
+                action = getattr(DashboardApi(app), method)
+                with (
+                    mock.patch.object(
+                        config,
+                        "open",
+                        create=True,
+                        side_effect=PermissionError("denied"),
+                    ),
+                    mock.patch.object(threading.Thread, "start") as launch,
+                ):
+                    result = action(*args)
+                    snapshot = app.get_snapshot(0)
+                launch.assert_not_called()
+                work.assert_not_called()
+                self.assertFalse(result["ok"])
+                self.assertIn("read the saved miner list", result["message"])
+                self.assertEqual(result["notice"]["level"], "error")
+                self.assertEqual(snapshot["log"][-1]["level"], "error")
+                self.assertEqual(snapshot["controls"]["status"], "idle")
+                self.assertTrue(snapshot["controls"]["reset_enabled"])
+                self.assertTrue(snapshot["controls"]["restart_all_enabled"])
+                with mock.patch("dashboard.threading.Thread", _InlineThread):
+                    self.assertTrue(action(*args)["ok"])
+                work.assert_called_once()
+
+    def test_started_scan_reports_unreadable_settings_and_releases_controls(self):
+        ip = "192.0.2.1"
+        with temp_config([_gamma(ip)]):
+            app = TunerDashboard()
+            app.load_rows()
+            with mock.patch("dashboard.threading.Thread") as worker:
+                self.assertTrue(app.start_scan(ip, ip)["ok"])
+            with (
+                mock.patch.object(
+                    config, "open", create=True, side_effect=PermissionError("denied")
+                ),
+                mock.patch("config.requests.get") as probe,
+            ):
+                worker.call_args.kwargs["target"]()
+                snapshot = app.get_snapshot(0)
+            probe.assert_not_called()
+            self.assertIn("Scan failed: denied", snapshot["log"][-1]["text"])
+            self.assertEqual(snapshot["log"][-1]["level"], "error")
+            self.assertEqual([row["ip"] for row in snapshot["miners"]], [ip])
+            self.assertTrue(snapshot["controls"]["scan_enabled"])
+            self.assertIsNone(snapshot["scan"])
+
+    def test_refused_scan_launch_reports_failure_with_unreadable_settings(self):
+        ip = "192.0.2.1"
+        with (
+            temp_config([_gamma(ip)]),
+            mock.patch("dashboard.detect_miners", return_value=[]) as detect,
+        ):
+            app = TunerDashboard()
+            api = DashboardApi(app)
+            with (
+                mock.patch.object(
+                    config, "open", create=True, side_effect=PermissionError("denied")
+                ),
+                mock.patch.object(
+                    threading.Thread, "start", side_effect=RuntimeError("refused")
+                ),
+            ):
+                result = api.start_scan(ip, ip)
+                snapshot = app.get_snapshot(0)
+            self.assertFalse(result["ok"])
+            self.assertIn("Could not start the network scan", result["message"])
+            self.assertEqual(result["notice"]["level"], "error")
+            self.assertEqual(snapshot["log"][-1]["level"], "error")
+            self.assertIn(result["message"], snapshot["log"][-1]["text"])
+            self.assertTrue(snapshot["controls"]["scan_enabled"])
+            self.assertIsNone(snapshot["scan"])
+            detect.assert_not_called()
+            with mock.patch("dashboard.threading.Thread", _InlineThread):
+                self.assertTrue(api.start_scan(ip, ip)["ok"])
+            detect.assert_called_once()
+
+    def test_refused_scan_launch_logs_retry_without_reading_a_malformed_roster(self):
+        ip = "192.0.2.1"
+        with (
+            temp_config([None]),
+            mock.patch("dashboard.detect_miners", return_value=[]) as detect,
+        ):
+            app = TunerDashboard()
+            api = DashboardApi(app)
+            with (
+                mock.patch("dashboard.get_miners", wraps=config.get_miners) as roster,
+                mock.patch.object(
+                    threading.Thread, "start", side_effect=RuntimeError("refused")
+                ),
+            ):
+                result = api.start_scan(ip, ip)
+            roster.assert_not_called()
+            detect.assert_not_called()
+            self.assertFalse(result["ok"])
+            self.assertIn("Please try again.", result["message"])
+            self.assertEqual(result["notice"]["level"], "error")
+            snapshot = app.get_snapshot(0)
+            self.assertEqual([line["level"] for line in snapshot["log"]], ["error"])
+            self.assertIn(result["message"], snapshot["log"][-1]["text"])
+            self.assertTrue(snapshot["controls"]["scan_enabled"])
+            self.assertIsNone(snapshot["scan"])
+            saved = config.get_default_config()
+            saved["miners"] = [_gamma(ip)]
+            config.save_config(saved)
+            with mock.patch("dashboard.threading.Thread", _InlineThread):
+                self.assertTrue(api.start_scan(ip, ip)["ok"])
+            detect.assert_called_once()
+            self.assertEqual(app.get_snapshot(0)["log"][-1]["level"], "success")
+
+    def test_started_scan_logs_original_failure_after_roster_becomes_malformed(self):
+        ip = "192.0.2.1"
+
+        def fail_scan(*_args, **_kwargs):
+            saved = config.load_config()
+            saved["miners"] = [None]
+            config.save_config(saved)
+            raise OSError("discovery interrupted")
+
+        with (
+            temp_config([_gamma(ip, "Alpha")]),
+            mock.patch("dashboard.threading.Thread", _InlineThread),
+            mock.patch("dashboard.detect_miners", side_effect=fail_scan) as detect,
+        ):
+            app = TunerDashboard()
+            self.assertTrue(app.start_scan(ip, ip)["ok"])
+            detect.assert_called_once()
+            snapshot = app.get_snapshot(0)
+            self.assertEqual(
+                [line["level"] for line in snapshot["log"]], ["info", "error"]
+            )
+            self.assertIn("Scanning network from Alpha", snapshot["log"][0]["text"])
+            self.assertIn(
+                "Scan failed: discovery interrupted", snapshot["log"][-1]["text"]
+            )
+            self.assertTrue(snapshot["controls"]["scan_enabled"])
+            self.assertIsNone(snapshot["scan"])
 
 
 class ScanTests(unittest.TestCase):

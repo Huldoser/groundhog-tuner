@@ -2088,7 +2088,10 @@ class HistoryScreenTests(unittest.TestCase):
         miners = [_gamma("10.0.0.8", "Alpha"), _gamma("10.0.0.9", "Beta")]
         with temp_config(miners):
             app = TunerDashboard()
-            with mock.patch("dashboard.reset_miners_to_baseline", return_value=0):
+            with (
+                mock.patch("autotune.time"),
+                mock.patch("autotune.set_system_settings", return_value="Applied"),
+            ):
                 self.assertTrue(app.reset_miner_baseline("10.0.0.9")["ok"])
                 self.assertEqual(set(history.last_events("reset")), {"10.0.0.9"})
                 self.assertTrue(app.reset_baseline()["ok"])

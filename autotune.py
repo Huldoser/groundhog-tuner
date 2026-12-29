@@ -81,11 +81,11 @@ def _clear_miner_status(ip):
         _miner_status.pop(ip, None)
 
 
-def _reset_one_miner_to_baseline(miner, log_callback):
+def _reset_one_miner_to_baseline(miner, log_callback, on_reset=None):
     """Write factory clocks for one miner and set its start clocks to them.
 
-    Returns False when the miner did not accept the write. An empty address
-    is not a failure.
+    Returns False when the miner did not accept the write. Raises if the
+    start clocks could not be saved. An empty address is not a failure.
     """
     ip = (miner or {}).get("ip")
     if not ip:
@@ -94,20 +94,31 @@ def _reset_one_miner_to_baseline(miner, log_callback):
     message = set_system_settings(ip, stock_volt, stock_freq)
     applied = settings_were_applied(message)
     log_callback(message, "success" if applied else "error")
-    update_miner(ip, {"start_freq": stock_freq, "start_volt": stock_volt})
+    if not update_miner(ip, {"start_freq": stock_freq, "start_volt": stock_volt}):
+        raise RuntimeError(f"Could not save stock start clocks for {ip}")
     _clear_miner_status(ip)
+    if on_reset is not None:
+        on_reset(ip)
     return applied
 
 
 def reset_miners_to_baseline(
-    miners, log_callback, stagger_seconds=STARTUP_STAGGER_SECONDS, parallel=False
+    miners,
+    log_callback,
+    stagger_seconds=STARTUP_STAGGER_SECONDS,
+    parallel=False,
+    *,
+    on_reset=None,
 ):
     """Write factory clocks and forget the learned setpoint for each saved miner.
 
-    A failed write is logged and does not skip clearing that miner or the ones after it.
+    A hardware rejection is logged and does not skip clearing that miner or its peers.
     Min, max, temperature, and power limits are left as the user set them.
     parallel=True starts every write together and ignores the stagger.
-    Returns how many miners rejected the write.
+    on_reset(ip) runs after clearing that miner's learned setpoint, even if
+    its hardware rejected the write. In parallel mode it runs on the workers.
+    Returns the number of hardware rejections. A settings error propagates
+    to the caller after any parallel workers finish.
     """
     miners = list(miners or [])
     failed = 0
@@ -115,19 +126,34 @@ def reset_miners_to_baseline(
 
     def run(miner):
         nonlocal failed
-        if _reset_one_miner_to_baseline(miner, log_callback):
+        if _reset_one_miner_to_baseline(miner, log_callback, on_reset):
             return
         with failed_lock:
             failed += 1
 
     if parallel:
+        errors = []
+
+        def run_parallel(miner):
+            try:
+                run(miner)
+            except Exception as exc:
+                with failed_lock:
+                    errors.append(exc)
+
         threads = []
-        for miner in miners:
-            thread = threading.Thread(target=run, args=(miner,), daemon=True)
-            thread.start()
-            threads.append(thread)
-        for thread in threads:
-            thread.join()
+        try:
+            for miner in miners:
+                thread = threading.Thread(
+                    target=run_parallel, args=(miner,), daemon=True
+                )
+                thread.start()
+                threads.append(thread)
+        finally:
+            for thread in threads:
+                thread.join()
+        if errors:
+            raise errors[0]
         return failed
     for index, miner in enumerate(miners):
         if index > 0 and stagger_seconds:
